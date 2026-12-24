@@ -108,14 +108,15 @@ class Recorder:
         time = float(self.times[-1])
         return next((s for s in (30, 60, 120, 180, 300) if time <= 0.92 * s), 60 * math.ceil(time / 60 + 0.4))
 
-    def draw(self, target, rect, ui, speed: float | None, over: bool):
+    def draw(self, target, rect, edges, ui, speed: float | None, over: bool):
         """Draw the strip and handle its controls.  Returns a new speed, or None.
 
+        ``edges`` are the left and right that the rest of the window lines up with.
         ``speed`` of None means an environment sets the pace; ``over`` that the mission ended.
         """
         pen, theme = ui.pen, ui.theme
         pygame.draw.line(target, theme.ink, rect.topleft, rect.topright)
-        inner = rect.inflate(-2 * pen.px(20), 0)
+        inner = pygame.Rect(edges[0], rect.y, edges[1] - edges[0], rect.height)
         tall = pen.px(30)
         y = rect.y + pen.px(16)
         left = pygame.Rect(inner.x, y, pen.px(178), tall)
@@ -172,8 +173,13 @@ class Recorder:
             pygame.gfxdraw.filled_polygon(target, shade + [(shade[-1][0], zero), (shade[0][0], zero)],
                                           mix(theme.paper, theme.jam, 0.28))
             polyline(target, theme.ink, list(zip(xs.tolist(), ys.tolist())), 1.4 * pen.scale)
+        lettered = -math.inf
         for seconds in self.collisions[-200:]:
             x, d = to_x(seconds), pen.px(4)
+            if x - lettered > pen.px(34):
+                pen.text(target, "Hit", (x + d + pen.px(3), plot.bottom - 2 * d), "tick", theme.ink, "midleft",
+                         halo=theme.paper)
+                lettered = x
             stroke(target, theme.ink, (x - d, plot.bottom - 3 * d), (x + d, plot.bottom - d), 2)
             stroke(target, theme.ink, (x - d, plot.bottom - d), (x + d, plot.bottom - 3 * d), 2)
 

@@ -105,6 +105,9 @@ class Autopilot:
     def _watch_progress(self, position, time: float, speed: float) -> None:
         """If a few seconds of flying went nowhere, commit to going round one side."""
         elapsed, self._then = time - self._then, time
+        if elapsed > 1.0:       # someone else was flying: what they did says nothing about being stuck
+            self._trail.clear()
+            self._bias = 0.0
         self._trail.append((time, position.copy()))
         if time - self._trail[0][0] < PATIENCE:
             return

@@ -3,7 +3,7 @@
 A drone hunts a hidden GPS jammer. The project is two things that share one simulation:
 
 - a window in which you fly the drone, or watch the autopilot do it, over a chart where **the jamming is the terrain**;
-- a [Gymnasium](https://gymnasium.farama.org) environment for training an agent on exactly the same physics.
+- a [Gymnasium](https://gymnasium.farama.org) environment for training an agent in the same world.
 
 ![Day chart with the receiver open](docs/chart-day.png)
 
@@ -46,7 +46,7 @@ Press `I` to lift the same chart into a block you can turn with the mouse:
 
 The strip along the bottom records the whole flight. Drag along it to look back, or replay it; the live flight waits.
 
-Press `H` for the full legend and all keys.
+Press `H` for the legend and the keys. The wheel zooms, dragging moves the map.
 
 ## Train on it
 
@@ -59,17 +59,19 @@ observation, info = env.reset(seed=1)
 observation, reward, terminated, truncated, info = env.step(env.action_space.sample())
 ```
 
-**Actions**: 8 headings (up, down, left, right, up-right, up-left, down-right, down-left), all the same speed.
+**Presets**: `Easy` has a weak jammer (0 dBm), no moving obstacles, no battery limit and a clear sky. `Challenging` has 8 dBm, 3 m per step, 70 % moving obstacles and a constant storm. `Custom`, the default, has 3 dBm, 2 m per step, 30 % and a changing forecast.
+
+**Actions**: 8 headings (up, down, left, right, up-right, up-left, down-right, down-left), all the same speed. The drone changes speed at once; in the window it takes about 0.3 s. Set `config.world.response_time = 0.3` to train with that lag.
 
 **Observation**: 4510 numbers. The first 4494 are the telemetry-band spectrogram, 107 frequencies × 42 moments, scaled to [-4, 4] against fixed levels, so a stronger jammer looks stronger. Then drone x, y; jammer x, y; velocity x, y; battery; time left; and the free distance along each of the 8 headings.
 
 `reveal_state=False` replaces the true drone position with the drone's own estimate and blanks the jammer position. That is the interesting problem: with the default, two subtractions solve it.
 
-**Episode end**: `terminated` when the jammer is reached or the battery is empty; `truncated` when the mission clock runs out after 300 s (3,000 steps), or after `max_episode_steps` if you set it. `gym.make(..., max_episode_steps=500)` works too.
+**Episode end**: `terminated` when the jammer is reached or the battery is empty; `truncated` when the mission clock runs out after 300 s (3,000 steps), or after `max_episode_steps` if you set it. `gym.make(..., max_episode_steps=500)` also cuts the episode, but from outside: the time left still counts to 300 s and there is no `mission` summary. `DroneJammerEnv(max_episode_steps=500)` gives you both.
 
-**Reward**: 0.1 per metre closer, −0.05 per step, −1 per collision, −50 for an empty battery or running out of time, and 100 plus up to 20 for the battery left on reaching the jammer. Progress cancels out over any detour, so circling earns nothing.
+**Reward**: 0.1 per metre closer, −0.05 per step, −1 per collision, −50 for an empty battery or the mission clock running out, and 100 plus up to 20 for the battery left on reaching the jammer. Progress cancels out over any detour, so circling earns nothing.
 
-**`info`**: positions of drone and jammer, distance, C/N₀, jamming level, GPS state, position error, bit errors, battery, time, a novelty bonus (`intrinsic_reward`) and, on the last step, a `mission` summary.
+**`info`**: `drone_pos`, `jammer_pos`, `distance`, `cn0`, `jam_to_signal`, `snr` (telemetry), `gps`, `fix_error`, `bit_errors`, `energy`, `time`, `event`, `intrinsic_reward` (a novelty bonus) and, on the last step, `mission`. `jam_to_signal` is in dB over the GPS signal; the zero of the chart is about 34 on that scale (35 for noise, 32 for a tone).
 
 `render_mode="human"` opens the same window on the agent's flight; `"rgb_array"` returns the picture.
 
@@ -80,7 +82,8 @@ observation, reward, terminated, truncated, info = env.step(env.action_space.sam
 | `DroneJammerEnv(...).main_loop()` | the same, or `python -m drone_jammer`. The window flies a copy, so your environment stays as it was. |
 | `gps_freq=1.57542e6` | in Hz: `1.57542e9`, which is the default |
 | `render_mode="human"` by default | no window unless you ask for one |
-| `use_logging=True` by default | off; with it on, one line per episode goes to `log_path` |
+| `use_logging=True` by default | off; with it on, one line per episode goes to `log_path` (`training_log.csv` in the current folder) |
+| `apply_preset("Stormy Weather")` | `env.sim.weather.set_state("Stormy")` before `reset()` |
 | `max_episode_steps=1000` by default | the mission clock ends the episode |
 | 4500 observations, the last two always zero | 4510: velocity is real, and battery, time left and free distances are new |
 | `theme="light"` or `"dark"` | still accepted; the names are now `day` and `night` |
@@ -103,7 +106,7 @@ Two things are exaggerated for the sake of the game: rain and fog weaken the sig
 
 | File | Contents |
 | --- | --- |
-| `drone_jammer/config.py` | every number, in one place |
+| `drone_jammer/config.py` | the settings: world, radio, weather, presets, rewards |
 | `drone_jammer/simulation.py` | the world and its rules |
 | `drone_jammer/field.py`, `radio.py`, `navigation.py`, `weather.py` | propagation, telemetry, GPS and autopilot, weather |
 | `drone_jammer/env.py` | the Gymnasium environment |

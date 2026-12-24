@@ -10,7 +10,7 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 
 | Measured on the original | Before | Now |
 | --- | --- | --- |
-| Position decoded from telemetry, no jammer | 600 to 1,000 m wrong | within 2 cm |
+| Position decoded from telemetry, no jammer | always one of the same two points: 550 m wrong on average, up to 1,070 m | within 2 cm |
 | Jammer power falls per tenfold distance | 50 dB (exponent 5) | 25 dB (exponent 2.5) |
 | Change in the spectrogram caused by the jammer at 100 m | 0.002 on a 12-unit scale | plainly visible |
 | Default missions the autopilot finishes | 79 % (then stuck on a wall) | 100 % of 150 |
@@ -56,7 +56,7 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 | 22 | Rewards and time limits used the wall clock, so a slow computer scored differently. | Simulated time only. |
 | 23 | `reset(seed=...)` did not repeat the map. NumPy seeds silently became 42. | Same seed, same episode, including weather and radio noise. |
 | 24 | `reset()` turned any exception into an observation of zeros. | Exceptions reach you. |
-| 25 | Obstacles were placed once per process and never moved in `step()`. | New layout each episode; the moving ones move. |
+| 25 | Obstacles were placed once, when the environment was made, and never moved in `step()`. | New layout each episode; the moving ones move. |
 | 26 | Obstacles, battery and time decided the outcome but were not observed. | Battery, time left and the free distance along each action are in the observation. The mission clock really ends the episode. |
 | 27 | The last two observation values, meant to be velocity, were always zero. | They are the velocity. |
 | 28 | Observations left the declared space (−6 in a box that ends at −4). | Always inside. |
@@ -94,7 +94,7 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 | # | Before | Now |
 | --- | --- | --- |
 | 52 | A dashboard of unrelated boxes in default fonts and rainbow colours. | One idea, an aeronautical chart in which jamming is terrain, carried through every view. |
-| 53 | The map showed dots on a grid and nothing about the jamming. | Shaded relief, contours, and the edge of usable GPS drawn like the edge of restricted airspace. |
+| 53 | The map showed dots on a grid and a glow around the jammer that was the same size whatever its power. | Shaded relief, contours, and the edge of usable GPS drawn like the edge of restricted airspace. |
 | 54 | A 3-D spectrogram drawn by matplotlib stalled the window for 350 ms every second. | A spectrogram and a ridge view, both drawn in milliseconds. matplotlib is gone. |
 | 55 | The spectrogram was mostly solid yellow: its colour range covered 5 % of the data. | A single-hue scale over the full range. |
 | 56 | Zooming and panning the spectrogram mislabelled it, and dragging went backwards. | Zoom about the cursor; axis and picture move together. |
@@ -104,18 +104,18 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 | 60 | A left click on Play toggled it twice, so it did nothing. The slider and Reset did nothing. | One click, one action. Drag the trace to scrub. |
 | 61 | Hover tooltips looked at the mirror image of the cursor position. | They describe what is under the cursor, anywhere on the map. |
 | 62 | Map zoom was anchored to a corner, with no way to pan. | The wheel zooms about the cursor, dragging pans, `F` follows the drone. |
-| 63 | Everything was placed for exactly 1600 × 1120, so resizing, full screen and compact mode broke. | The layout and type scale with the window, from 640 × 480 to 4K. |
+| 63 | Everything was placed for exactly 1600 × 1120, so resizing, full screen and compact mode broke. | The layout and type scale with the window, from 800 × 600 to 4K. |
 | 64 | The metrics panel overlapped itself and was half hidden by the playback bar. | One sentence that says what is happening, and four gauges with their limits marked. |
 | 65 | Weather sliders ran out of their box, and the wind dial was stuck at zero. | A weather tab with working scales, a wind barb and what the weather does to this flight. |
-| 66 | Help text was black on black, with half the lines cut off. | A legend tab with every symbol and key. |
+| 66 | Help text was black on black, with half the lines cut off. | A legend tab with the chart's symbols and the keys. |
 | 67 | Tuning keys 1 to 5 had no handler; "hover mode" was unreachable. | Every setting is a control in the Setup tab. Shift flies at half speed. |
 | 68 | Click targets in the axis dialog were 40 px apart, the fields 30 px. | Controls are drawn and hit-tested from the same rectangle. |
 | 69 | A tick interval of 1 blanked the map, permanently, because it was saved. | Units and grid interval are choices that cannot be invalid. Unreadable preferences are ignored. |
-| 70 | Weather was painted over the text. | Weather lies under the symbols and never touches the text. |
+| 70 | Weather was painted over the text. | Weather lies on the ground, under the symbols and the lettering. |
 | 71 | Wind particles were simulated but never drawn. | Wind and rain are visible, and can be stopped. |
 | 72 | The light and high-contrast themes were unreadable in places. | Day, night and high contrast, each checked for contrast and for colour-blind separation. |
 | 73 | Mouse only. | Tab, arrows and Enter reach every control, with a visible focus frame. |
-| 74 | Nothing said how a mission went, and the score on screen never moved. | The headline says what happened, what it cost and the score, by the same rules an agent is scored by. The mission is logged. |
+| 74 | Nothing said how a mission went, and the high score never moved. | The headline says what happened, what it cost and the score, by the same rules an agent is scored by. The mission is logged. |
 | 75 | | New: survey mode, in which the chart stays blank until the drone has been there. |
 | 76 | | New: pause, 2× and 4× speed, F12 to save a picture, metres, kilometres, feet or nautical miles. |
 
@@ -127,7 +127,7 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 | 78 | 47 broad `except` blocks that replaced errors with plausible data. | None. |
 | 79 | A worker thread read the radio settings while the main thread changed them, and could freeze the window for minutes. | Workers get their own data and only paint pictures. |
 | 80 | Quitting ended Python itself, with success reported even after a crash. | `main_loop()` returns. |
-| 81 | Preference and log files were written to whatever folder you were in. | `~/.drone_jammer`. |
+| 81 | Preference and log files were written to whatever folder you were in. | `~/.drone_jammer`. An environment writes only the log you ask for. |
 | 82 | matplotlib and psutil were required. | numpy, scipy, gymnasium, pygame and contourpy. |
 | 83 | No tests. | A test suite covering the radio, the rules, the environment and the window. |
 

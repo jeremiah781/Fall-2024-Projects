@@ -113,7 +113,7 @@ class Ui:
         for i in range(11):
             x = left + round((right - left) * i / 10)
             pygame.draw.line(target, theme.quiet, (x, y), (x, y + pen.px(6 if i % 5 == 0 else 3)))
-        x = left + (right - left) * (value - low) / (high - low)
+        x = left + (right - left) * min(max((value - low) / (high - low), 0), 1)
         stroke(target, self.ink, (left, y), (x, y), 3.0 * pen.scale)
         if live is not None:        # where conditions are now, on their way to the pointer
             at = left + (right - left) * min(max((live - low) / (high - low), 0), 1)

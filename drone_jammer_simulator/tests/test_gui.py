@@ -429,6 +429,76 @@ def test_no_obstacle_hangs_over_the_edge_of_the_block():
             assert (block.pixels[-2:] == theme.paper).all()
 
 
+def test_grid_labels_show_the_coordinate_they_mark():
+    from drone_jammer.gui.panel import GRID_CHOICES
+    from drone_jammer.gui.units import UNITS, format_distance
+    for unit, choices in GRID_CHOICES.items():
+        for choice in choices:
+            for k in range(1, 5):
+                metres = k * choice / UNITS[unit]
+                assert float(format_distance(metres, unit, choice / UNITS[unit])) == pytest.approx(k * choice)
+
+
+def test_a_gust_does_not_throw_the_clouds_about(app):
+    app.sim.weather.set_state("Stormy")
+    app.now = 600.0             # a long session
+    last = None
+    for _ in range(240):
+        app.update(1 / 60)
+        app.draw()
+        if last is not None:
+            assert np.abs(app.chart._blown - last).max() < 0.02
+        last = app.chart._blown.copy()
+
+
+def test_zooming_out_never_shows_blank_ground():
+    app = App(Simulation(seed=5), size=(900, 600))
+    app.chart.zoom = 4.0
+    app.draw()
+    app.chart.reset_view()
+    app.draw()
+    ground = pygame.surfarray.array3d(app.window.subsurface(app.chart.rect.inflate(-20, -20)))
+    flat = (ground == np.array(app.theme.land[1])).all(axis=2).mean()
+    assert flat < 0.5 and ground.std() > 10
+    app.close()
+
+
+def test_a_late_picture_does_not_replace_the_right_one():
+    import time
+
+    from drone_jammer.gui.relief import Painter
+
+    def paint(value, wait):
+        time.sleep(wait)
+        return value
+    painter = Painter(paint)
+    painter.request("whole", "whole", 0)
+    painter.request("part", "part", 0.05)
+    painter.request("whole", "whole", 0)
+    time.sleep(0.1)
+    assert painter.request("whole", "whole", 0) == "whole"
+    painter.close()
+
+
+def test_a_twitch_of_the_mouse_keeps_the_drone_in_view(app):
+    app.draw()
+    app.chart.pan(1, 0)
+    assert app.chart.follow
+    app.chart.oblique = True
+    press(app, pygame.K_PLUS)
+    assert app.chart.zoom == 1
+
+
+def test_replayed_weather_is_shown_as_it_was(app):
+    app.tab = "Weather"
+    pass_time(app, 3)
+    app.sim.weather.set_state("Stormy")
+    pass_time(app, 5)
+    app.recorder.cursor = 5.0
+    spots = places(app)
+    assert "Rain" not in spots and "trace" in spots     # the sliders are for looking at
+
+
 def test_command_line():
     options = parse(["--seed", "3", "--preset", "easy", "--theme", "night", "--compact"])
     assert (options.seed, options.preset, options.theme, options.compact) == (3, "easy", "night", True)

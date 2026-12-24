@@ -240,3 +240,31 @@ def test_gps_status_does_not_flicker():
             changes += sim.navigator.status != last
             last = sim.navigator.status
     assert changes <= 16
+
+
+def test_the_autopilot_takes_over_without_a_detour():
+    for seed in (3, 5, 7, 11):
+        sim = Simulation(seed=seed)
+        sim.weather.set_state("Sunny")
+        for k in range(80):         # three seconds of autopilot, then five of hovering
+            sim.advance(0.1, sim.autopilot_heading() if k < 30 else None)
+        gap = sim.distance
+        for _ in range(30):
+            sim.advance(0.1, sim.autopilot_heading())
+        assert sim.distance < gap - 30
+
+
+def test_the_difficulty_shown_is_the_one_in_force():
+    sim = Simulation(seed=0)
+    assert sim.preset == "Custom"
+    sim.apply_preset("Easy")
+    assert sim.preset == "Easy"
+    sim.config.world.use_energy = True
+    assert sim.preset == "Custom"
+
+
+def test_the_battery_never_reads_below_empty():
+    sim = empty_field()
+    sim.jammer, sim.energy = sim.position + [11.0, 0.0], 0.05
+    sim.advance(0.1, 0.0)
+    assert sim.status == CAPTURED and sim.energy == 0

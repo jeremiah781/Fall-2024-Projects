@@ -15,7 +15,10 @@ def nice_step(rough: float) -> float:
 def format_distance(metres: float, unit: str, step: float | None = None) -> str:
     value = metres * UNITS[unit]
     if step is not None:
-        digits = max(0, -math.floor(math.log10(step * UNITS[unit]) + 1e-9))
+        size = step * UNITS[unit]
+        # As many decimals as the step itself has (0.25 needs two), or else its first digit's.
+        digits = next((d for d in range(4) if abs(round(size, d) - size) < 1e-6 * size),
+                      max(0, -math.floor(math.log10(size) + 1e-9)))
         return f"{value:.{digits}f}"
     return f"{value:.0f}" if unit in ("m", "ft") else f"{value:.2f}"
 

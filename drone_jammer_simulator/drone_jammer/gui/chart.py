@@ -17,7 +17,7 @@ from . import symbols
 from .draw import Pen, dashes, polygon, stroke, to_surface, trail
 from .oblique import TILT, paint_block
 from .relief import INTERVAL, SAFE_TINTS, Painter, paint, tint_table
-from .theme import Theme
+from .theme import Theme, mix
 from .units import UNITS, format_distance, nice_step, say_distance
 
 Spot = namedtuple("Spot", "bend at ends angle")     # a place for lettering, in metres
@@ -43,6 +43,7 @@ class Chart:
         self.track = self.estimates = np.zeros((0, 2))
         self._onto = None           # (area, view) while painting something other than the window
         self._random = np.random.default_rng(1)
+        self._clock, self._running, self._blown = None, 0.0, np.zeros(2)    # drift of the weather
         self.reset_view()
         self.new_mission()
 
@@ -102,7 +103,7 @@ class Chart:
 
     def pan(self, dx: float, dy: float) -> None:
         self.center = self.center + np.array([-dx, dy]) / self.pixels_per_metre
-        self.follow = False
+        self.follow = self.zoom == 1.0      # with the whole field in view there is nothing to pan
         self._keep_inside()
 
     # -- drawing --------------------------------------------------------------------
@@ -194,13 +195,15 @@ class Chart:
             if key != self._layer_key:
                 self._layer, self._layer_key = pygame.Surface((have, have)), key
                 self._onto = (self._layer.get_rect(), relief.view)
-                self._paint_layer(self._layer, surface, relief, reading)
+                self._paint_layer(self._layer, surface, relief)
                 self._onto = None
             target.blit(self._layer, np.rint(self.to_screen([x0, y1])).astype(int).tolist())
             return
-        # The view moved on: stretch the last picture until the next is ready.
+        # The view moved on: rough tints, and the last picture stretched over them, until
+        # the next is ready.
+        band = np.clip(height[::-1] / INTERVAL + SAFE_TINTS, 0, len(self.theme.land) - 1).astype(int)
+        self._blit_field(target, to_surface(tint_table(self.theme)[band].astype(np.uint8)))
         corner, far = self.to_screen([[x0, y1], [x1, y0]])
-        target.fill(self.theme.land[1], self.rect)
         stretched = np.maximum(np.rint(far - corner), 1).astype(int)
         if stretched.max() < 4 * self.rect.width:
             target.blit(pygame.transform.scale(surface, stretched.tolist()), np.rint(corner).astype(int).tolist())
@@ -208,12 +211,12 @@ class Chart:
             self._draw_unsurveyed(target)
         self._draw_grid(target)
 
-    def _paint_layer(self, layer, surface, relief, reading) -> None:
+    def _paint_layer(self, layer, surface, relief) -> None:
         layer.blit(surface, (0, 0))
         if self.survey:
             self._draw_unsurveyed(layer)
         self._draw_grid(layer)
-        self._spots = sorted(self._draw_limit(layer, relief, reading), key=lambda spot: spot.bend)
+        self._spots = sorted(self._draw_limit(layer, relief), key=lambda spot: spot.bend)
 
     def _draw_block(self, target, reading) -> None:
         """The block diagram, with the moving things placed on its surface."""
@@ -233,7 +236,7 @@ class Chart:
         def place(points):
             return block.on_ground(points) * self.rect.width / block.pixels.shape[0] + self.rect.topleft
         if len(self.track) > 1:
-            trail(target, theme.nav, place(self.track).tolist(), 2.4 * pen.scale)
+            trail(target, theme.nav, place(self.track).tolist(), 2.4 * pen.scale, theme.land[2])
         if self.jammer_visible(reading):
             symbols.jammer(pen, target, place([sim.jammer])[0], theme.jam, theme.paper)
         ground = place([reading.position])[0]
@@ -259,24 +262,24 @@ class Chart:
         polygon(target, theme.quiet, [at(r, 0), at(-0.6 * r, -0.45 * r), at(-0.25 * r, 0)])
         pen.text(target, "N", at(1.5 * r, 0), "strong", theme.ink, "center")
 
+    def _blit_field(self, target, picture) -> None:
+        """Blow up a picture of the whole field, one pixel per grid node, over the part in view."""
+        area, view = self._frame()
+        n = picture.get_width()
+        cell = self.sim.config.world.size * self.pixels_per_metre / n
+        x0, y0, x1, y1 = np.asarray(view) * n / self.sim.config.world.size
+        part = pygame.Rect(int(x0), int(n - y1), math.ceil(x1 - x0) + 1, math.ceil(y1 - y0) + 1).clip(picture.get_rect())
+        target.blit(pygame.transform.smoothscale(picture.subsurface(part), (round(part.w * cell), round(part.h * cell))),
+                    (area.x + round((part.x - x0) * cell), area.y + round((part.y - (n - y1)) * cell)))
+
     def _draw_unsurveyed(self, target) -> None:
         """Blank paper over the ground the drone has not flown near yet."""
-        size, n = self.sim.config.world.size, GRID_NODES
-        veil = pygame.Surface((n, n), pygame.SRCALPHA)
+        veil = pygame.Surface((GRID_NODES, GRID_NODES), pygame.SRCALPHA)
         veil.fill(self.theme.paper)
         alpha = pygame.surfarray.pixels_alpha(veil)
         alpha[:] = (255 * (1 - self.surveyed[::-1].T)).astype(np.uint8)
         del alpha
-        corner = self.to_screen([0, size])
-        side = round(size * self.pixels_per_metre)
-        if self.zoom <= 2.5:
-            target.blit(pygame.transform.smoothscale(veil, (side, side)), corner)
-            return
-        x0, y0, x1, y1 = np.asarray(self._frame()[1]) * n / size
-        part = pygame.Rect(int(x0), int(n - y1), math.ceil(x1 - x0) + 1, math.ceil(y1 - y0) + 1).clip(veil.get_rect())
-        cell = side / n
-        target.blit(pygame.transform.smoothscale(veil.subsurface(part), (round(part.w * cell), round(part.h * cell))),
-                    (corner[0] + part.x * cell, corner[1] + part.y * cell))
+        self._blit_field(target, veil)
 
     def step(self) -> float:
         """Grid interval in metres."""
@@ -299,7 +302,7 @@ class Chart:
             at = round(self.to_screen([0, y])[1])
             pygame.gfxdraw.hline(target, area.left, area.right, at, color)
 
-    def _draw_limit(self, target, relief, reading) -> list:
+    def _draw_limit(self, target, relief) -> list:
         """Where GPS gives out, drawn like the edge of restricted airspace.
 
         Returns the places where the line could be named.
@@ -331,22 +334,37 @@ class Chart:
                 stroke(target, theme.jam, points[i], points[i] + inward[i] * comb, 1.0)
             if not self.survey:
                 candidates += self._lettering_spots(points, inward)
-        for x, y, angle, level in relief.labels:
-            at = self.to_screen([x, y])
-            hidden = len(reading.obstacles) and distance_to_rects((x, y), reading.obstacles).min() < 12
-            if self.is_surveyed([x, y]) and not hidden and area.inflate(-40, -40).collidepoint(at):
-                ink = theme.paper if level >= 20 and theme.name != "High contrast" else theme.contour
-                pen.text(target, f"{level:+d}", at, "tick", ink, "center", angle=angle,
-                         halo=theme.land[int(np.clip(level / INTERVAL + SAFE_TINTS, 0, len(theme.land) - 1))])
         return candidates
 
     def _draw_lettering(self, target, reading) -> None:
-        """Name the limit line at the best place that nothing else needs."""
+        """Figures on the height lines, and a name for the limit line, wherever nothing is in the way."""
         pen, room = self.pen, self.rect.inflate(-self.pen.px(40), -self.pen.px(40))
-        busy = [(self.to_screen(reading.position), pen.px(190))]
-        if self.jammer_visible(reading):
-            busy.append((self.to_screen(self.sim.jammer), pen.px(130)))
+        drone = self.to_screen(reading.position)
+        busy = [(drone, pen.px(190))]
         boxes = [self._box(rect).inflate(pen.px(22), pen.px(22)) for rect in reading.obstacles]
+        mast = pygame.Rect(0, 0, 0, 0)
+        if self.jammer_visible(reading):
+            foot = self.to_screen(self.sim.jammer)
+            busy.append((foot, pen.px(130)))
+            mast = pygame.Rect(0, 0, pen.px(56), pen.px(56))
+            mast.midbottom = round(foot[0]), round(foot[1]) + pen.px(12)
+        clutter = [self.to_screen(self.track)] if len(self.track) else []
+        for x, y, angle, level in self._relief.picture.labels:
+            at = self.to_screen([x, y])
+            clutter.append(at[None])
+            if (self.is_surveyed([x, y]) and room.collidepoint(at) and not mast.collidepoint(at)
+                    and math.dist(at, drone) > pen.px(100) and not any(box.collidepoint(at) for box in boxes)):
+                ink = self.theme.paper if level >= 20 and self.theme.name != "High contrast" else self.theme.contour
+                tint = self.theme.land[int(np.clip(level / INTERVAL + SAFE_TINTS, 0, len(self.theme.land) - 1))]
+                pen.text(target, f"{level:+d}", at, "tick", ink, "center", angle=angle, halo=tint)
+        clutter = np.vstack(clutter) if clutter else np.zeros((0, 2))
+
+        def crossed(begin, end):
+            """Does the track or a figure touch the words between these two points?"""
+            along = (end - begin) / np.hypot(*(end - begin))
+            apart = clutter - begin
+            forward, aside = apart @ along, apart @ (-along[1], along[0])
+            return np.any((np.abs(aside) < pen.px(12)) & (forward > 0) & (forward < np.hypot(*(end - begin))))
 
         def pick(spots):
             """The first spot in view that keeps clear of the symbols and the obstacles."""
@@ -357,7 +375,8 @@ class Chart:
             for place, reach in busy:
                 good &= np.hypot(*np.moveaxis(shown[:, 1] - place, -1, 0)) > reach
             return next((spots[i] for i in np.flatnonzero(good)
-                         if not any(box.clipline(*shown[i, ::2].tolist()) for box in boxes)), None)
+                         if not any(box.clipline(*shown[i, ::2].tolist()) for box in boxes)
+                         and not crossed(shown[i, 0], shown[i, 2])), None)
         last = self._lettered
         if last not in self._spots:
             # Obstacles keep reshaping the line a little; stay put unless there is a reason to go.
@@ -423,15 +442,15 @@ class Chart:
     def _draw_tracks(self, target) -> None:
         if len(self.track) < 2:
             return
-        trail(target, self.theme.nav, self.to_screen(self.track).tolist(), 2.4 * self.pen.scale)
+        trail(target, self.theme.nav, self.to_screen(self.track).tolist(), 2.4 * self.pen.scale, self.theme.land[2])
         dashes(target, self.theme.nav, self.to_screen(self.estimates[-300:]).tolist(), 5, 5, 1.2 * self.pen.scale)
 
     def _draw_symbols(self, target, reading) -> None:
         theme, pen = self.theme, self.pen
         at, believed = self.to_screen(reading.position), self.to_screen(reading.estimate)
-        symbols.rose(pen, target, at, theme.nav, theme.land[2])
         symbols.bearing_lobe(target, at, reading.bearing, reading.bearing_spread,
-                             pen.px(20), pen.px(62), theme.jam, theme.jam)
+                             pen.px(20), pen.px(62), theme.jam, theme.land[2])
+        symbols.rose(pen, target, at, theme.nav, theme.land[2])     # its figures stay readable over the lobe
         if self.jammer_visible(reading):
             symbols.jammer(pen, target, self.to_screen(self.sim.jammer), theme.jam, theme.paper)
         heading = math.atan2(reading.velocity[1], reading.velocity[0]) if reading.velocity.any() else math.pi / 2
@@ -456,35 +475,44 @@ class Chart:
 
     # -- weather ----------------------------------------------------------------------
     def _draw_weather(self, target, reading, clock) -> None:
-        drift, wind = clock if self.animate else 0.0, reading.wind
-        self._draw_sky(target, reading, drift)
+        wind = reading.wind
         speed = float(np.hypot(*wind))
+        # Add up what the wind has done, so that a gust speeds the clouds up instead of
+        # moving them to where they would be had it always blown like this.
+        elapsed, self._clock = clock - (clock if self._clock is None else self._clock), clock
+        if self.animate:
+            self._running += elapsed
+            if speed > 0:
+                self._blown = self._blown + np.array([wind[0], -wind[1]]) / speed * (0.02 + 0.014 * speed) * elapsed
+        self._draw_sky(target, reading)
         if speed > 0.8:
-            self._draw_wind(target, wind, speed, drift)
+            self._draw_wind(target, wind, speed)
         if reading.weather["rain_intensity"] > 0.05:
-            self._draw_rain(target, reading.weather["rain_intensity"], wind, drift)
+            self._draw_rain(target, reading.weather["rain_intensity"])
 
-    def _draw_sky(self, target, reading, drift) -> None:
-        """Cloud shadow and fog.  They drift slowly, so ten small pictures a second will do."""
+    def _draw_sky(self, target, reading) -> None:
+        """Cloud shadow and fog.  They drift slowly, so a new small picture every pixel or so will do."""
         cloud, fog = 0.42 * reading.weather["cloud_cover"], 0.75 * reading.weather["fog_density"] ** 1.5
         if max(cloud, fog) < 0.03:
             return
-        key = (int(drift * 10), round(cloud, 2), round(fog, 2), self.rect.width, self.theme.name)
+        shift = 0.085 * self._blown
+        key = (*np.round(500 * shift).tolist(), round(cloud, 2), round(fog, 2), self.rect.width, self.theme.name)
         if key != self._sky_key:
-            wind, side = reading.wind, max(self.rect.width // 5, 8)
+            side = max(self.rect.width // 5, 8)
             axis = (np.arange(side, dtype=np.float32) + 0.5) / side
 
             def patches(amount, radius, offset):
                 """How much a group of soft round patches covers, from 0 to 1."""
                 clear, span = np.ones((side, side), dtype=np.float32), 1 + 2 * radius
                 for i, (u, v) in enumerate(self._clouds if amount >= 0.03 else ()):
-                    x = (u + offset + drift * (0.004 + 0.0012 * wind[0]) * (1 + 0.2 * i)) % 1 * span - radius
-                    y = (v + offset * i - drift * 0.0012 * wind[1]) % 1 * span - radius
+                    x = (u + offset + shift[0] * (1 + 0.2 * i)) % 1 * span - radius
+                    y = (v + offset * i + shift[1] * (1 + 0.2 * i)) % 1 * span - radius
                     fall = np.clip(1 - np.hypot(axis[None] - x, axis[:, None] - y) / radius, 0, 1)
                     clear *= 1 - amount * fall * fall * (3 - 2 * fall)
                 return (1 - clear)[..., None]
             shade, veil = patches(cloud, 0.30, 0.0), patches(fog, 0.36, 0.5)
-            color = np.float32((10, 24, 40)) * shade * (1 - veil) + np.float32(self.theme.paper) * veil
+            mist = mix(self.theme.paper, self.theme.ink, 0.3) if self.theme.dark else self.theme.paper
+            color = np.float32((10, 24, 40)) * shade * (1 - veil) + np.float32(mist) * veil
             pixels = np.concatenate([color, 255 * (1 - (1 - shade) * (1 - veil))], axis=2)
             # BGRA is the order of the screen; anything else is converted again at every blit.
             pixels = (pixels[..., [2, 1, 0, 3]] + 0.5).astype(np.uint8)
@@ -507,22 +535,20 @@ class Chart:
             return pygame.transform.smoothscale(canvas.premul_alpha(), (size, size))
         return self.pen.remember(("streak", name, angle, length, width, color), make)
 
-    def _draw_wind(self, target, wind, speed, clock) -> None:
+    def _draw_wind(self, target, wind, speed) -> None:
         side, count = self.rect.width, min(len(self._motes), int(8 + 5 * speed))
-        unit = np.array([wind[0], -wind[1]]) / speed
-        shift = clock * (0.02 + 0.014 * speed)
         mark = self._streak("wind", math.atan2(wind[1], wind[0]), self.pen.px(8 * round(2 + 0.7 * min(speed, 12))),
                             1.3 * self.pen.scale, self.theme.ink)
         for i, mote in enumerate(self._motes[:count]):
-            at = (mote + unit * shift * (0.7 + 0.6 * (i % 5) / 4)) % 1.0 * side + self.rect.topleft
+            at = (mote + self._blown * (0.7 + 0.6 * (i % 5) / 4)) % 1.0 * side + self.rect.topleft
             self.pen.stamp(target, mark, at)
 
-    def _draw_rain(self, target, rain, wind, clock) -> None:
+    def _draw_rain(self, target, rain) -> None:
         """Rain seen from above: small rings where drops land."""
         side, theme = self.rect.width, self.theme
         color = theme.quiet if theme.dark else theme.ink
         for i in range(int(120 * rain)):
-            life = clock * (1.1 + 0.05 * (i % 7)) + i * 0.618
+            life = self._running * (1.1 + 0.05 * (i % 7)) + i * 0.618
             turn, age = int(life), life % 1        # each drop lands somewhere new
             u, v = (i * 0.754877 + turn * 0.1329) % 1, (i * 0.569840 + turn * 0.3719) % 1
             at = (round(self.rect.x + u * side), round(self.rect.y + v * side))

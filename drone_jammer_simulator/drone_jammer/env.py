@@ -245,12 +245,17 @@ class DroneJammerEnv(gym.Env):
                       self._intrinsic_total, outcome)
 
     def config_dict(self) -> dict:
-        """The full configuration, ready to store beside a trained model."""
+        """World, radio and reward settings as plain values.
+
+        Store the constructor arguments (preset, reveal_state, frame_stack, ...) beside
+        it; they are not in here.
+        """
         return asdict(self.config)
 
 
 def write_log(path: Path, episode, reward, steps, intrinsic, outcome) -> None:
     """Append one mission to the CSV log, with a header if the file is new."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     is_new = not path.exists() or path.stat().st_size == 0
     with open(path, "a", newline="") as file:
         writer = csv.writer(file)

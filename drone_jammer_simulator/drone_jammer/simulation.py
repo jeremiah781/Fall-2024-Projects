@@ -1,7 +1,7 @@
 """The world and its rules, with no drawing and no Gymnasium in sight.
 
 Both the learning environment and the interactive window drive this one class,
-so an agent trains on exactly the physics a person flies.
+so an agent trains in the world a person flies in.
 """
 from __future__ import annotations
 
@@ -57,7 +57,6 @@ class Simulation:
         self.config = config or Config()
         self.link = TelemetryLink(self.config.radio, self.config.world.size)
         self.weather = Weather()
-        self.preset = "Custom"
         self.precision = False              # half speed, half the energy per metre
         self.reset(np.random.default_rng(seed))
 
@@ -131,13 +130,24 @@ class Simulation:
                 best, best_gap = spot, gap
         return best
 
+    @property
+    def preset(self) -> str:
+        """The difficulty these settings amount to.  Anything that matches none is Custom."""
+        world, radio = self.config.world, self.config.radio
+        now = (world.velocity, radio.symbol_rate, radio.carrier_freq, world.dynamic_obstacle_ratio,
+               radio.jammer_eirp_dbm, world.use_energy, world.use_time)
+        for name, p in PRESETS.items():
+            if np.allclose(now, (p.velocity, p.symbol_rate, p.carrier_freq, p.dynamic_obstacle_ratio,
+                                 p.jammer_eirp_dbm, p.use_energy, p.use_time)):
+                return name
+        return "Custom"
+
     def apply_preset(self, name: str) -> None:
         name = name.capitalize()
         if name not in PRESETS:
             raise ValueError(f"preset must be one of {', '.join(PRESETS)}, not {name!r}")
         preset = PRESETS[name]
         world, radio = self.config.world, self.config.radio
-        self.preset = name
         world.velocity = preset.velocity
         world.use_energy, world.use_time = preset.use_energy, preset.use_time
         radio.symbol_rate, radio.carrier_freq = preset.symbol_rate, preset.carrier_freq
@@ -212,7 +222,8 @@ class Simulation:
 
         self.time += dt
         if world.use_energy:
-            self.energy -= world.energy_per_metre * (0.5 if self.precision else 1.0) * moved
+            used = world.energy_per_metre * (0.5 if self.precision else 1.0) * moved
+            self.energy = max(self.energy - used, 0.0)
         self._sense(dt, self.velocity)
 
         if self._closest_approach(before) <= world.capture_radius:

@@ -28,17 +28,17 @@ def drone(pen: Pen, target, center, heading: float, color, rim, size=34, hollow=
             return (middle + (x * math.cos(a) - y * math.sin(a)) * unit,
                     middle - (x * math.sin(a) + y * math.cos(a)) * unit)
         rotors = [at(sx * 8, sy * 8) for sx in (1, -1) for sy in (1, -1)]
-        layers = [(rim, 2.2), (color, 0.0)] if not hollow else [(color, 0.0)]
+        layers = [(rim, 1.4 if hollow else 2.2), (color, 0.0)]
         for shade, extra in layers:
             for rotor in rotors:
                 width = max(1, round((1.5 + 2 * extra) * unit))
                 if hollow:
-                    pygame.draw.circle(big, shade, rotor, round(4.8 * unit), max(1, round(1.2 * unit)))
+                    pygame.draw.circle(big, shade, rotor, round((4.8 + extra) * unit), max(1, round((1.2 + 2 * extra) * unit)))
                 else:
                     pygame.draw.line(big, shade, at(0, 0), rotor, max(1, round((2.6 + 2 * extra) * unit)))
                     pygame.draw.circle(big, shade, rotor, round((5.2 + extra) * unit), width if extra == 0 else 0)
             nose = [at(11 + extra, 0), at(-4 - extra, 4.6 + extra), at(-1.5, 0), at(-4 - extra, -4.6 - extra)]
-            if hollow:
+            if hollow and extra == 0:
                 pygame.draw.polygon(big, shade, nose, max(1, round(1.2 * unit)))
             else:
                 pygame.draw.polygon(big, shade, nose)
@@ -80,6 +80,7 @@ def rose(pen: Pen, target, center, color, halo, radius=86):
     def paint(big, f):
         middle = big.get_width() / 2
         r = pen.px(radius) * f
+        pygame.draw.circle(big, halo, (middle, middle), r + 1.5 * f, round(4.3 * f))
         pygame.draw.circle(big, color, (middle, middle), r, max(1, round(1.3 * f)))
         for degrees in range(0, 360, 5):
             a = math.radians(90 - degrees)
@@ -91,7 +92,7 @@ def rose(pen: Pen, target, center, color, halo, radius=86):
         tip = middle - r - 13 * pen.scale * f       # the north arrow
         pygame.draw.polygon(big, color, [(middle, tip), (middle - 5 * pen.scale * f, middle - r),
                                          (middle + 5 * pen.scale * f, middle - r)])
-    pen.stamp(target, pen.symbol(("rose", color, radius), size, paint), center)
+    pen.stamp(target, pen.symbol(("rose", color, halo, radius), size, paint), center)
     r = pen.px(radius) - pen.px(20)
     for degrees in range(0, 360, 30):
         a = math.radians(90 - degrees)
@@ -99,7 +100,7 @@ def rose(pen: Pen, target, center, color, halo, radius=86):
                  "tick", color, "center", halo=halo)
 
 
-def bearing_lobe(target, center, bearing, spread, inner, outer, color, line):
+def bearing_lobe(target, center, bearing, spread, inner, outer, color, halo):
     """What the direction finder hears: long and thin when sure, fat when not."""
     sharpness = 1 / max(1 - math.cos(min(spread * 1.6, 1.2)), 0.004)
     points = []
@@ -110,9 +111,10 @@ def bearing_lobe(target, center, bearing, spread, inner, outer, color, line):
         r = inner + (outer - inner) * gain
         a = bearing + off
         points.append((center[0] + r * math.cos(a), center[1] - r * math.sin(a)))
+    pygame.draw.lines(target, halo, False, points, 4)
     pygame.gfxdraw.filled_polygon(target, points + [center], (*color, 70))
     for a, b in itertools.pairwise(points):
-        stroke(target, line, a, b, 1.6)
+        stroke(target, color, a, b, 1.6)
 
 
 def wind_barb(target, center, wind, color, length=34.0):

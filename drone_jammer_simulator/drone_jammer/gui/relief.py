@@ -154,10 +154,11 @@ class Painter:
     def request(self, key, *arguments):
         """The newest finished picture.  Starts another if ``key`` is new."""
         if self._pending and self._pending[1].done():
-            self._key, job = self._pending
+            finished, job = self._pending
             self._pending = None
-            self.picture = job.result()
-            self.version += 1
+            if key != self._key:        # else the picture at hand is right and this one out of date
+                self._key, self.picture = finished, job.result()
+                self.version += 1
         if key != self._key and self._pending is None:
             if self.wait or self.picture is None:
                 self.picture, self._key = self.function(*arguments), key

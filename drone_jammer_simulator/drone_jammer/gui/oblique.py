@@ -68,7 +68,7 @@ def paint_block(height, drape, size, rects, azimuth, side, theme, known=None, de
     level = gaussian_filter(height.astype(np.float32), 1.7, mode="nearest")
     level = np.clip(level, BASE_DB + 6, PEAK_DB)
     if known is not None:       # ground nobody has surveyed lies flat and blank
-        level = np.where(known > 0.5, level, -12.0).astype(np.float32)
+        level = (level * known).astype(np.float32)
     c, s = math.cos(azimuth), math.sin(azimuth)
     reach = size * (abs(c) + abs(s))
     tall = reach * math.sin(TILT) + (PEAK_DB - BASE_DB) * LIFT * math.cos(TILT)
@@ -89,8 +89,6 @@ def paint_block(height, drape, size, rects, azimuth, side, theme, known=None, de
     behind = np.zeros_like(inside)
     behind[1:] = inside[:-1]
     for i, (x, y, w, h) in enumerate(rects):
-        if known is not None and known[round((y + h / 2) * per_metre), round((x + w / 2) * per_metre)] <= 0.5:
-            continue
         middle_x, middle_y = x + w / 2 - size / 2, y + h / 2 - size / 2
         half = (w * abs(c) + h * abs(s)) / 2, (w * abs(s) + h * abs(c)) / 2
         a, b = middle_x * c - middle_y * s, middle_x * s + middle_y * c

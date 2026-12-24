@@ -1,4 +1,5 @@
 import csv
+import sys
 import warnings
 
 import gymnasium as gym
@@ -242,3 +243,34 @@ def test_the_window_cannot_change_the_environment(monkeypatch):
     env.main_loop()
     assert np.array_equal(before, rollout(env, 5, [3] * 20)[0])
     assert not pygame.display.get_init()
+
+
+def test_the_log_folder_is_made_when_it_is_missing(tmp_path):
+    log = tmp_path / "runs" / "today" / "log.csv"
+    rollout(DroneJammerEnv(use_logging=True, log_path=str(log), max_episode_steps=2), 0, [0, 1])
+    assert len(log.read_text().splitlines()) == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no signals to take over")
+def test_drawing_leaves_the_process_alone():
+    """SDL's display takes over SIGTERM, which would keep a scheduler from stopping a training job."""
+    import signal
+    import subprocess
+    code = ("import signal, os; from drone_jammer import DroneJammerEnv;"
+            "env = DroneJammerEnv(render_mode='rgb_array'); env.reset(seed=0); env.render();"
+            "os.kill(os.getpid(), signal.SIGTERM); print('still here')")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                          check=False)
+    assert done.returncode == -signal.SIGTERM and "still here" not in done.stdout
+
+
+def test_the_window_starts_a_mission_when_the_episode_was_over():
+    from drone_jammer.gui.app import App
+    env = DroneJammerEnv()
+    env.reset(seed=0)
+    env.sim.jammer = env.sim.position + [5.0, 0.0]
+    env.step(3)
+    assert env.sim.status == "captured"
+    app = App(env.sim, offscreen=True, size=(900, 600))
+    assert app.sim.status == "flying"
+    app.close()
