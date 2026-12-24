@@ -71,7 +71,7 @@ class ReceiverPanel:
                  theme.jam)
         note = "Darker is stronger" if not theme.dark else "Brighter is stronger"
         if self.ridges:
-            note = "Oldest slice at the back"
+            note = "Oldest at the back"
         pen.text(target, note, (self.plot.right, rect.y + pen.px(2)), "note", theme.quiet, "topright")
 
     def _levels(self, frame, frames=FRAMES):
@@ -200,9 +200,10 @@ class ReceiverPanel:
             read, meant = (format_distance(v, self.unit, step) for v in (frame.position[k], sent[k]))
             value = pen.text(target, f"{name} {read} {self.unit}", (a, y + pen.px(6)), "strong",
                              theme.ink if ok else theme.jam)
-            note = "as sent" if ok else f"but {meant} was sent"
-            pen.text(target, pen.fit(note, "note", b - value.right - pen.px(10)),
-                     (value.right + pen.px(10), y + pen.px(8)), "note", theme.quiet)
+            note = "as sent" if ok else "off by a hair" if read == meant else f"sent {meant}"
+            gap = min(pen.px(10), max(b - value.right - pen.width(note, "note"), 2))
+            pen.text(target, pen.fit(note, "note", b - value.right - gap), (value.right + gap, y + pen.px(8)),
+                     "note", theme.quiet)
         self._draw_verdict(target, (plot.x, y + pen.px(32)), frame)
 
     def _draw_verdict(self, target, at, frame) -> None:
@@ -212,8 +213,8 @@ class ReceiverPanel:
             text = "The ground station reads this report correctly."
         else:
             distance = say_distance(miss, self.unit) if miss >= 1 else "less than a metre"
-            text = (f"{errors} bit{'s' if errors > 1 else ''} flipped. "
-                    f"The ground station places the drone {distance} from where it reported.")
+            text = (f"{errors} bits flipped, which move the report by {distance}." if errors > 1
+                    else f"1 bit flipped, which moves the report by {distance}.")
         pen.text(target, pen.fit(text, "note", self.plot.width), at, "note", theme.jam if errors else theme.quiet)
 
     def _draw_probe(self, target, frame, cursor) -> None:

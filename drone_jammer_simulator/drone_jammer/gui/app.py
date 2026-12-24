@@ -57,12 +57,12 @@ class App:
         self.preferences = {} if external or offscreen else self._load_preferences()
         self.theme = get_theme(theme or self.preferences.get("theme", "day"))
 
-        pygame.display.init()
         pygame.font.init()
         want = size or (COMPACT_SIZE if compact else FULL_SIZE)
-        if offscreen:
+        if offscreen:       # without the display, which would take over the process's signals
             self.window = pygame.Surface(want)
         else:
+            pygame.display.init()
             pygame.display.set_caption("Drone and jammer")
             self._windowed = self._fit_to_desktop(want)
             self._open_window()
@@ -97,6 +97,8 @@ class App:
         self.now = 0.0              # s of real time shown, drives the weather marks
         if not external:
             sim.config.world.response_time = AIRFRAME_LAG
+            if sim.status != FLYING:        # handed over by an environment whose episode had ended
+                sim.reset(np.random.default_rng(sim.frame_seed))
         self._begin_mission()
         self._lay_out()
 
@@ -130,16 +132,19 @@ class App:
         room = height - strip - top - below
         self.top_rect = self.column_rect = None
         if self.compact:            # only the headline, above the map
-            self.top_rect = pygame.Rect(left, px(18), width - left - right, px(64))
-            top = self.top_rect.bottom + px(10)
+            top = px(92)
             side = max(min(height - strip - top - below, width - left - right), px(120))
             self.chart.rect = pygame.Rect(left + (width - left - right - side) // 2, top, side, side)
+            wide = min(max(side, px(640)), width - 2 * px(16))
+            self.top_rect = pygame.Rect(max(self.chart.rect.centerx - wide // 2, px(16)), px(18), wide, px(64))
+            self.edges = self.top_rect.left, self.top_rect.right
         elif stacked:               # the column goes under the map
             tall = px(790)
             side = max(min(room - tall, width - left - right), px(120))
             self.chart.rect = pygame.Rect(left + (width - left - right - side) // 2, top, side, side)
             wide = min(width - 2 * right, px(900))
             self.column_rect = pygame.Rect((width - wide) // 2, top + side + below + px(12), wide, tall - px(26))
+            self.edges = self.column_rect.left, self.column_rect.right
         else:
             gap = px(44)
             column = max(min(width - left - room - gap - right, px(780)), px(560))
@@ -147,6 +152,7 @@ class App:
             shift = (width - left - side - gap - column - right) // 2
             self.chart.rect = pygame.Rect(left + shift, top, side, side)
             self.column_rect = pygame.Rect(self.chart.rect.right + gap, top, column, height - strip - top - px(14))
+            self.edges = self.chart.rect.left, self.column_rect.right
 
     # -- missions --------------------------------------------------------------------
     def new_mission(self) -> None:
@@ -182,7 +188,6 @@ class App:
             return
         from ..env import write_log
         try:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
             write_log(self.log_path, self.missions_flown, score, round(sim.time / sim.config.world.step_dt), 0.0,
                       sim.status)
         except OSError as problem:
@@ -223,7 +228,7 @@ class App:
         if event.type == pygame.QUIT:
             self.closed = True
         elif event.type == pygame.VIDEORESIZE and not self.fullscreen:
-            self._windowed = (max(event.w, 640), max(event.h, 480))
+            self._windowed = (max(event.w, 800), max(event.h, 600))
         elif event.type == pygame.MOUSEMOTION:
             ui.mouse = self.cursor = event.pos
             if self._drag:
@@ -315,10 +320,10 @@ class App:
             chart.follow = True
         elif key in (pygame.K_0, pygame.K_HOME):
             chart.reset_view()
-        elif key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
-            chart.zoom_at(self.chart.rect.center, 1.25)
-        elif key in (pygame.K_MINUS, pygame.K_KP_MINUS):
-            chart.zoom_at(self.chart.rect.center, 0.8)
+        elif key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS, pygame.K_MINUS, pygame.K_KP_MINUS):
+            if not chart.oblique:
+                closer = key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS)
+                chart.zoom_at(chart.rect.center, 1.25 if closer else 0.8)
         elif key == pygame.K_m:
             self.timing = not self.timing
         elif key == pygame.K_F11 and not self.offscreen:
@@ -445,7 +450,7 @@ class App:
             self.panel.draw(target, self.column_rect, steady, self._telemetry(recorder.reading if still else None))
         else:
             self.panel.draw_headline(target, self.top_rect, steady)
-        speed = recorder.draw(target, self.strip_rect, self.ui, None if self.external else self.speed,
+        speed = recorder.draw(target, self.strip_rect, self.edges, self.ui, None if self.external else self.speed,
                               self.sim.status != FLYING or self.cut_short)
         if speed:
             self.speed = speed

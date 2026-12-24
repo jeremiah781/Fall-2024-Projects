@@ -1,7 +1,8 @@
-"""Every number the simulator depends on, in one place.
+"""The settings of the simulator: world, radio, weather, presets and rewards.
 
 Nothing in here is computed; the physics lives in ``radio``, ``field`` and
-``simulation``.  Units are in the name or in the comment beside the value.
+``simulation``.  Constants that belong to one formula stay beside it.  Units are
+in the name or in the comment beside the value.
 """
 from __future__ import annotations
 

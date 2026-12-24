@@ -155,8 +155,10 @@ def polyline(target, color, points, width=1.0):
         stroke(target, color, a, b, width)
 
 
-def trail(target, color, points, width=1.0, recent=400):
+def trail(target, color, points, width=1.0, halo=None, recent=400):
     """A long path.  Only its newest part gets smooth edges, so the cost stays bounded."""
+    if halo is not None:
+        pygame.draw.lines(target, halo, False, points, round(width) + 3)
     if len(points) > recent + 1:
         pygame.draw.lines(target, color, False, points[:-recent], max(1, round(width)))
         points = points[-recent - 1:]

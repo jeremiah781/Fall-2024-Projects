@@ -33,6 +33,7 @@ VIEW_KEYS = (
     ("Tab, Enter", "Use the controls by keyboard"),
     ("F11  F12", "Full screen, save a picture"),
     ("M", "Frame timing"),
+    ("Ctrl+Q", "Close the window"),
 )
 MISSION_KEYS = (            # an environment keeps these to itself
     ("Arrows, W A S D", "Fly the drone yourself"),
@@ -50,15 +51,15 @@ def headline(app, reading) -> tuple[str, str, bool]:
     sim, unit = app.sim, app.chart.unit
     if app.recorder.cursor is None and (sim.status != FLYING or app.cut_short):
         flown = f"{clock_text(sim.time)} and {say_distance(sim.distance_flown, unit)} of flying"
-        best = f" Score {sim.score():.0f}, best {app.best_score:.0f}." if app.missions_flown > 1 else \
-            f" Score {sim.score():.0f}."
+        score = f"Score {sim.score():.0f}, best {app.best_score:.0f}." if app.missions_flown > 1 else \
+            f"Score {sim.score():.0f}."
         away = say_distance(sim.distance, unit)
         if sim.status == CAPTURED:
             left = f", {sim.energy:.0f} % battery left" if sim.config.world.use_energy else ""
-            return "Jammer found", f"It took {flown}{left}.{best}", False
+            return "Jammer found", f"{score} It took {flown}{left}.", False
         if sim.status == NO_ENERGY:
-            return "Battery empty", f"Down {away} short of the jammer after {flown}.{best}", False
-        return ("Out of steps" if sim.status == FLYING else "Out of time"), f"The jammer was still {away} away.{best}", False
+            return "Battery empty", f"{score} It came down {away} short of the jammer after {flown}.", False
+        return ("Out of steps" if sim.status == FLYING else "Out of time"), f"{score} The jammer was still {away} away.", False
     off = say_distance(max(reading.fix_error, 1), unit)
     if reading.gps == "lost":
         return "GPS lost", f"Dead reckoning puts the drone about {off} from where it really is.", True
@@ -84,7 +85,7 @@ class Panel:
             self.app.receiver.unit = self.app.chart.unit
             self.app.receiver.draw(target, body, frame, reading, self.app.cursor)
         elif tab == "Weather":
-            self.app.ui.locked = self.app.external
+            self.app.ui.locked = self.app.external or self.app.recorder.cursor is not None
             self._draw_weather(target, body, reading)
             self.app.ui.locked = False
         elif tab == "Setup":
@@ -115,13 +116,13 @@ class Panel:
         errors = frame.bit_errors
         known = app.chart.jammer_visible(reading)
         bearing = symbols.compass(reading.bearing)
-        away = say_distance(reading.distance, app.chart.unit) if known else "Not found yet"
+        away = say_distance(reading.distance, app.chart.unit) if known else "Not found"
         # A receiver that lost its lock needs a stronger signal to get it back.
         needed = radio.reacquire_threshold if reading.gps == "lost" else radio.tracking_threshold
         rows = (
             ("Jamming", over, -30, 40, 0, over > 0, "At the GPS limit" if abs(over) < 0.5 else f"{abs(over):.0f} dB {'over' if over > 0 else 'under'} GPS limit"),
             ("GPS signal", reading.cn0, 0, 50, needed, reading.gps == "lost",
-             f"{reading.cn0:.0f} dB-Hz, needs {needed:.0f}"),
+             f"{f'{reading.cn0:.0f} dB-Hz' if reading.cn0 >= 1 else 'No signal'}, needs {needed:.0f}"),
             ("Telemetry", None, 0, 32, None, errors > 0,
              f"{errors} of {len(frame.sent)} bits wrong" if errors else "All bits correct"),
             ("Jammer", reading.distance if known else None, 0, 0.75 * world.size, None, False,
@@ -195,10 +196,10 @@ class Panel:
     # -- weather ----------------------------------------------------------------------
     def _draw_weather(self, target, rect, reading) -> None:
         app, pen, ui, theme = self.app, self.app.pen, self.app.ui, self.app.theme
-        weather = app.sim.weather
+        weather, past = app.sim.weather, app.recorder.cursor is not None
         row = pygame.Rect(rect.x, rect.y, rect.width, pen.px(32))
         picked = ui.choice(target, "sky", row, ("Forecast", *WEATHER_STATES),
-                           "Forecast" if weather.automatic else weather.state)
+                           None if past else "Forecast" if weather.automatic else weather.state)
         if picked == "Forecast":
             weather.automatic = True
         elif picked:
@@ -206,13 +207,16 @@ class Panel:
         note = (f"The forecast for {int(weather.hour):02d}:{int(weather.hour % 1 * 60):02d} is {weather.state.lower()}. "
                 f"It is revised every {weather.update_interval:.0f} seconds."
                 if weather.automatic else "Held until you choose Forecast. The dot shows conditions on their way.")
-        if app.external:
+        if past:
+            note = f"Conditions at {clock_text(reading.time)}. Return to live to change them."
+        elif app.external:
             note = "Set by the environment."
         y = row.bottom + pen.px(8)
         pen.text(target, pen.fit(note, "note", rect.width), (rect.x, y), "note", theme.quiet)
         y += pen.px(28)
         for name, (label, low, high, unit) in WEATHER_PARAMS.items():
-            value, live = weather.target[name], reading.weather[name]
+            live = reading.weather[name]
+            value = live if past else weather.target[name]
             step = 0.5 if name == "wind_speed" else math.radians(5) if name == "wind_direction" else 0.05
             if name == "wind_direction":        # the compass runs clockwise from north
                 value, live = math.radians(symbols.compass(value)), math.radians(symbols.compass(live))
@@ -221,7 +225,7 @@ class Panel:
                 words = f"{value:.1f} {unit}"
             else:
                 words = f"{100 * value:.0f} %"
-            changed = self._slide(target, rect, y, label, value, low, high, step, words, live)
+            changed = self._slide(target, rect, y, label, value, low, high, step, words, None if past else live)
             if changed is not None:
                 weather.set_target(name, (math.pi / 2 - changed) % (2 * math.pi) if name == "wind_direction" else changed)
             y += pen.px(33)
@@ -272,13 +276,11 @@ class Panel:
         value = self._slide(target, rect, y, "Drone speed", world.speed, 5, 40, 1, f"{world.speed:.0f} m/s")
         if value is not None:
             world.velocity = value * world.step_dt
-            sim.preset = "Custom"
         y += line
         ratio = 100 * world.dynamic_obstacle_ratio
         value = self._slide(target, rect, y, "Moving obstacles", ratio, 0, 100, 10, f"{ratio:.0f} %")
         if value is not None:
             sim.set_dynamic_ratio(value / 100)
-            sim.preset = "Custom"
         y += line
         space = self._row(target, rect, y, "Limits")
         half = space.width // 2
@@ -292,7 +294,6 @@ class Panel:
                             f"{radio.jammer_eirp_dbm:+.0f} dBm")
         if value is not None:
             radio.jammer_eirp_dbm = value
-            sim.preset = "Custom"
         y += line
         picked = ui.choice(target, "kind", self._row(target, rect, y, "Jammer waveform"),
                            tuple(k.capitalize() for k in JAMMER_KINDS), radio.jammer_kind.capitalize())
@@ -346,10 +347,10 @@ class Panel:
         entries = (
             ("Drone", self._show_drone), ("Where it thinks it is", self._show_belief),
             ("Path flown and believed", self._show_paths), ("Compass, 3 means 030°", self._show_compass),
-            ("Jammer", self._show_jammer), ("Bearing the antenna hears", self._show_bearing),
+            ("Jammer", self._show_jammer), ("Bearing of the signal", self._show_bearing),
             ("Edge of usable GPS", self._show_limit), ("Height lines, every 5 dB", self._show_contours),
             ("Obstacle, blocks radio", self._show_obstacle), ("Moving obstacle", self._show_moving),
-            ("Rain and wind", self._show_weather), ("Wind, 8 m/s toward 090°", self._show_barb))
+            ("Rain and wind", self._show_weather), ("Wind, 8 m/s to 090°", self._show_barb))
         keys = VIEW_KEYS if self.app.external else MISSION_KEYS + VIEW_KEYS
         wide = rect.width >= pen.px(640)        # else the keys go below, and the symbols in two columns
         rows = 12 if wide else 6
@@ -400,7 +401,7 @@ class Panel:
 
     def _show_bearing(self, target, x, y) -> None:
         pen, theme = self.app.pen, self.app.theme
-        symbols.bearing_lobe(target, (x - pen.px(8), y), 0.0, math.radians(9), pen.px(8), pen.px(30), theme.jam, theme.jam)
+        symbols.bearing_lobe(target, (x - pen.px(8), y), 0.0, math.radians(9), pen.px(8), pen.px(30), theme.jam, theme.land[2])
 
     def _show_limit(self, target, x, y) -> None:
         pen, color = self.app.pen, self.app.theme.jam
