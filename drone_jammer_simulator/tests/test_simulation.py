@@ -1,0 +1,242 @@
+import math
+
+import numpy as np
+import pytest
+
+from drone_jammer.config import WEATHER_STATES, Config
+from drone_jammer.geometry import chord_lengths, distance_to_rects, path_blocked
+from drone_jammer.simulation import CAPTURED, FLYING, NO_ENERGY, NO_TIME, Simulation
+
+
+def empty_field(**world) -> Simulation:
+    config = Config()
+    config.world.min_obstacles = config.world.max_obstacles = 0
+    for name, value in world.items():
+        setattr(config.world, name, value)
+    sim = Simulation(config, seed=0)
+    sim.weather.set_state("Sunny")
+    return sim
+
+
+def fly(sim, dt=0.1):
+    while sim.status == FLYING:
+        sim.advance(dt, sim.autopilot_heading())
+    return sim
+
+
+def test_geometry():
+    wall = np.array([[10.0, 10.0, 20.0, 10.0]])
+    assert chord_lengths((0, 15), [(100, 15)], wall)[0, 0] == pytest.approx(20)
+    assert chord_lengths((0, 0), [(100, 0)], wall)[0, 0] == 0
+    assert distance_to_rects((0, 15), wall)[0] == pytest.approx(10)
+    assert distance_to_rects((15, 15), wall)[0] == 0
+    assert path_blocked(np.array([0.0, 15.0]), np.array([100.0, 15.0]), wall, 0)
+    assert not path_blocked(np.array([0.0, 40.0]), np.array([100.0, 40.0]), wall, 5)
+
+
+def test_every_heading_covers_the_same_ground():
+    lengths = []
+    for eighth in range(8):
+        sim = empty_field()
+        sim.jammer = np.array([900.0, 900.0])
+        before = sim.position.copy()
+        sim.advance(0.1, eighth * math.pi / 4)
+        lengths.append(np.linalg.norm(sim.position - before))
+    assert np.ptp(lengths) < 0.1
+
+
+def test_up_is_north():
+    sim = empty_field()
+    sim.advance(0.1, math.pi / 2)
+    assert sim.position[1] > 500
+
+
+@pytest.mark.parametrize("seeds", [range(12), range(500, 512)])
+def test_autopilot_finds_the_jammer(seeds):
+    for seed in seeds:
+        sim = fly(Simulation(seed=seed))
+        assert sim.status == CAPTURED, f"seed {seed}: {sim.status}"
+
+
+def test_the_drone_never_enters_an_obstacle():
+    for seed in range(6):
+        config = Config()
+        config.world.dynamic_obstacle_ratio = 1.0
+        sim = Simulation(config, seed=seed)
+        rng = np.random.default_rng(seed)
+        for k in range(400):
+            if k % 15 == 0:
+                heading = rng.uniform(0, 2 * math.pi)
+            sim.advance(0.1, heading)
+            if len(sim.obstacles):
+                assert distance_to_rects(sim.position, sim.obstacles).min() > 0
+            assert np.all((sim.position >= 0) & (sim.position <= 1000))
+
+
+def test_a_fast_drone_cannot_step_over_the_jammer():
+    sim = empty_field(velocity=60.0)
+    sim.jammer = sim.position + [30.0, 0.0]
+    assert sim.advance(0.1, 0.0) == CAPTURED
+
+
+def test_ways_to_lose():
+    sim = empty_field(energy_per_metre=1.0)
+    sim.jammer = np.array([20.0, 20.0])
+    while sim.status == FLYING:
+        sim.advance(0.1, 0.0 if int(sim.time) % 2 else math.pi)
+    assert sim.status == NO_ENERGY and sim.energy == 0
+    sim = empty_field(mission_time_limit=2.0)
+    sim.jammer = np.array([20.0, 20.0])
+    while sim.status == FLYING:
+        sim.advance(0.1, None)
+    assert sim.status == NO_TIME and sim.time == pytest.approx(2.0)
+
+
+def test_same_seed_same_mission_whatever_came_before():
+    def path(sim):
+        return np.array([(sim.advance(0.1, sim.autopilot_heading()), *sim.position)[1:] for _ in range(120)])
+    fresh = Simulation(seed=0)
+    fresh.reset(np.random.default_rng(9))
+    used = fly(Simulation(seed=3))
+    used.reset(np.random.default_rng(9))
+    assert np.array_equal(path(fresh), path(used))
+
+
+def test_nothing_reads_the_clock_on_the_wall(monkeypatch):
+    import time
+    sim = Simulation(seed=1)
+    monkeypatch.setattr(time, "time", lambda: 1 / 0)
+    monkeypatch.setattr(time, "perf_counter", lambda: 1 / 0)
+    sim.advance(0.1, 0.0)
+
+
+@pytest.mark.parametrize("state", WEATHER_STATES)
+def test_weather_reaches_what_was_chosen_and_stays(state):
+    sim = empty_field()
+    sim.weather.set_state(state)
+    for _ in range(300):
+        sim.weather.advance(0.1, sim.rng)
+    assert sim.weather.state == state
+    assert sim.weather.now == pytest.approx(sim.weather.target, abs=1e-3)
+
+
+def test_wind_pushes_harder_without_gps():
+    def drift(gps_lost):
+        sim = empty_field()
+        sim.weather.set_state("Overcast")
+        sim.weather.now = dict(sim.weather.target)
+        for name in ("turbulence_intensity", "gust_frequency"):
+            sim.weather.now[name] = sim.weather.target[name] = 0.0
+        sim.config.radio.jammer_eirp_dbm = 60.0 if gps_lost else -60.0
+        sim.advance(0.1, None)
+        start = sim.position.copy()
+        for _ in range(50):
+            sim.advance(0.1, None)
+        return np.linalg.norm(sim.position - start)
+    assert drift(True) > 4 * drift(False)
+
+
+def test_presets_change_what_they_say():
+    sim = Simulation(seed=2)
+    sim.apply_preset("Challenging")
+    assert sim.config.world.speed == pytest.approx(30)
+    assert sim.weather.state == "Stormy" and not sim.weather.automatic
+    assert np.count_nonzero(sim.obstacle_velocity.any(axis=1)) == round(0.7 * len(sim.obstacles))
+    sim.apply_preset("Easy")
+    assert not sim.obstacle_velocity.any() and not sim.config.world.use_energy
+
+
+@pytest.mark.parametrize("dt", [0.1, 1 / 60])
+def test_pushing_against_the_edge_goes_nowhere(dt):
+    sim = empty_field(use_time=False, use_energy=False)
+    sim.config.radio.jammer_eirp_dbm = 60.0         # no GPS: only dead reckoning
+    sim.jammer = np.array([20.0, 20.0])
+    for _ in range(round(60 / dt)):
+        sim.advance(dt, 0.0)
+    assert sim.velocity[0] == 0 and sim.collisions == 1
+    assert np.linalg.norm(sim.position - sim.navigator.estimate) < 200
+
+
+def test_scraping_along_a_wall_is_one_collision():
+    for dt in (0.1, 1 / 60):
+        sim = empty_field(use_time=False)
+        sim.weather.set_state("Stormy")
+        sim.position = np.array([100.0, 994.0])
+        sim.jammer = np.array([20.0, 20.0])
+        for _ in range(round(20 / dt)):
+            sim.advance(dt, 0.0)
+        assert sim.collisions <= 2
+
+
+def test_gps_is_as_good_at_any_step_length():
+    def error(dt):
+        sim = empty_field(use_time=False)
+        sim.config.radio.jammer_eirp_dbm = -60.0
+        errors = []
+        for _ in range(round(60 / dt)):
+            sim.advance(dt, None)
+            errors.append(np.linalg.norm(sim.position - sim.navigator.estimate))
+        return np.sqrt(np.mean(np.square(errors)))
+    assert error(1 / 60) == pytest.approx(error(0.1), rel=0.25)
+
+
+def test_slow_flight_is_not_mistaken_for_being_stuck():
+    sim = Simulation(seed=0)
+    sim.config.world.velocity, sim.config.world.use_time = 0.5, False
+    sim.weather.set_state("Foggy")
+    sim.weather.new_day()
+    fly(sim)
+    assert sim.status == CAPTURED and sim.distance_flown < 1.3 * sim.start_distance
+
+
+def test_an_obstacle_may_drift_away_from_the_drone():
+    sim = empty_field()
+    sim.obstacles = np.array([[460.0, 505.5, 80.0, 40.0]])
+    sim.obstacle_velocity = np.array([[0.0, 3.0]])
+    sim._drift_velocity = sim.obstacle_velocity.copy()
+    sim.jammer = np.array([20.0, 20.0])
+    for _ in range(50):
+        sim._move_obstacles(0.1)
+    assert sim.obstacles[0, 1] == pytest.approx(520.5)
+
+
+@pytest.mark.parametrize("size, obstacles", [(100, 10), (300, 10), (3000, 10), (1000, 0), (1000, 2)])
+def test_any_reasonable_field_can_be_set_up(size, obstacles):
+    config = Config()
+    config.world.size, config.world.max_obstacles = float(size), obstacles
+    sim = Simulation(config, seed=1)
+    assert len(sim.obstacles) <= obstacles and np.all(sim.obstacles[:, :2] >= 0)
+
+
+def test_unknown_preset_is_named():
+    with pytest.raises(ValueError, match="Easy, Challenging, Custom"):
+        Simulation(seed=0).apply_preset("Hard")
+
+
+def test_a_slow_drone_can_leave_the_edge_in_a_storm():
+    sim = empty_field()
+    sim.config.world.velocity, sim.config.world.response_time = 0.8, 0.3
+    sim.config.radio.jammer_eirp_dbm = 60.0
+    sim.weather.set_state("Stormy")
+    sim.weather.set_target("wind_direction", 0.0)       # blowing the drone against the edge
+    sim.weather.new_day()
+    sim.jammer, sim.position = np.array([20.0, 20.0]), np.array([995.0, 500.0])
+    for _ in range(600):
+        sim.advance(1 / 60, math.pi)
+    assert sim.position[0] < 990
+
+
+def test_gps_status_does_not_flicker():
+    changes = 0
+    for seed in range(4):
+        sim = Simulation(seed=seed)
+        last = sim.navigator.status
+        k = 0
+        while sim.status == FLYING:
+            if k % 6 == 0:
+                heading = sim.autopilot_heading()
+            sim.advance(1 / 60, heading)
+            k += 1
+            changes += sim.navigator.status != last
+            last = sim.navigator.status
+    assert changes <= 16

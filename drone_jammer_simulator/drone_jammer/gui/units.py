@@ -1,0 +1,27 @@
+"""Distances in the unit the user chose."""
+from __future__ import annotations
+
+import math
+
+UNITS = {"m": 1.0, "km": 0.001, "ft": 3.28084, "NM": 1 / 1852}
+
+
+def nice_step(rough: float) -> float:
+    """The nearest 1, 2 or 5 times a power of ten that is not below ``rough``."""
+    power = 10 ** math.floor(math.log10(rough))
+    return next(m * power for m in (1, 2, 5, 10) if m * power >= rough * 0.999)
+
+
+def format_distance(metres: float, unit: str, step: float | None = None) -> str:
+    value = metres * UNITS[unit]
+    if step is not None:
+        digits = max(0, -math.floor(math.log10(step * UNITS[unit]) + 1e-9))
+        return f"{value:.{digits}f}"
+    return f"{value:.0f}" if unit in ("m", "ft") else f"{value:.2f}"
+
+
+def say_distance(metres: float, unit: str) -> str:
+    """For sentences: with its unit, and in metres where kilometres or miles would read 0.00."""
+    if unit in ("km", "NM") and metres * UNITS[unit] < 0.1:
+        unit = "m"
+    return f"{format_distance(metres, unit)} {unit}"
