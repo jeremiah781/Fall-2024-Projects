@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
@@ -18,8 +19,8 @@ import pygame
 from ..config import JAMMER_KINDS
 from ..flight import SUFFIX, Flight, FlightError
 from ..geometry import distance_to_rects
-from ..simulation import FLYING, Simulation
-from . import preferences
+from ..simulation import CAPTURED, CLOSE_ENOUGH, FLYING, HALVING, REPORTED, STAND_OFF, Simulation
+from . import crash, preferences
 from .chart import Chart
 from .draw import Pen
 from .gamepad import Gamepad
@@ -30,9 +31,9 @@ from .record import Record
 from .recorder import Recorder
 from .sound import Sounds
 from .theme import THEMES, get_theme
-from .tips import Tips
+from .tips import Kept, Tips
 from .ui import Ui
-from .units import say_distance
+from .units import say_distance, whole
 
 FULL_SIZE, COMPACT_SIZE = (1600, 1000), (900, 1060)
 STACKED_SIZE = (960, 1720)  # for windows taller than wide
@@ -41,10 +42,55 @@ RECORD_EVERY = 6            # steps, so ten readings and steering decisions a se
 SPEEDS = (1.0, 2.0, 4.0)
 AIRFRAME_LAG = 0.3          # s; people see the drone accelerate, agents get crisp steps
 STILL = 6                   # px the mouse may move and still have clicked
+
+
+class Pacer:
+    """Keeps a steady frame rate: sleeps through most of each wait and watches the clock for the rest.
+
+    A sleep alone wakes up to a millisecond or two late, which at 120 frames a second
+    is a quarter of the frame.
+    """
+
+    def __init__(self):
+        self._last = time.perf_counter()
+        self.rate = 0.0             # frames a second lately
+
+    def wait(self, rate: float) -> float:
+        """Wait for the next frame.  Returns the seconds since the last one."""
+        due = self._last + 1 / rate
+        while (left := due - time.perf_counter()) > 0:
+            if left > 0.0015:
+                time.sleep(left - 0.001)
+        now = time.perf_counter()
+        passed, self._last = now - self._last, now
+        self.rate += (1 / max(passed, 1e-6) - self.rate) * 0.1
+        return passed
+
+
+def screen_rate() -> int | None:
+    """Pictures a second that the screen shows, where pygame can tell."""
+    ask = getattr(pygame.display, "get_current_refresh_rate", None)
+    try:
+        rate = ask() if ask else 0
+    except pygame.error:
+        rate = 0
+    return min(int(rate), 240) if rate >= 24 else None
 MOVES = {
     pygame.K_UP: (0, 1), pygame.K_w: (0, 1), pygame.K_DOWN: (0, -1), pygame.K_s: (0, -1),
     pygame.K_LEFT: (-1, 0), pygame.K_a: (-1, 0), pygame.K_RIGHT: (1, 0), pygame.K_d: (1, 0),
 }
+
+
+def daily_number(day=None) -> int:
+    """The mission everyone can fly on one day: its date as a number, such as 20261225."""
+    return int(time.strftime("%Y%m%d", day or time.localtime()))
+
+
+def miss_distance(origin, angle: float, place) -> float:
+    """How far a bearing line ruled from ``origin`` passes from ``place``, in metres."""
+    gap = np.asarray(place) - origin
+    along = gap[0] * math.cos(angle) + gap[1] * math.sin(angle)
+    return float(np.linalg.norm(gap)) if along <= 0 else abs(float(gap[1] * math.cos(angle) - gap[0] * math.sin(angle)))
 
 
 @dataclass
@@ -63,6 +109,8 @@ class Session:
     preset: str = "Custom"                          # the difficulty the mission began with
     kept: bool = False                              # its result is in the record
     cut_short: bool = False                         # an environment stopped it before it was over
+    bearing_log: list = field(default_factory=list)     # every line of the hunt, with where the jammer was
+    debrief: list = field(default_factory=list)     # what a finished hunt has to teach, in sentences
     surveyed: np.ndarray | None = None              # of the chart, while another session is shown
     flight: Flight | None = None                    # the saved flight, if it is one
 
@@ -110,7 +158,10 @@ class App:
             self._open_window()
             self.open_windows.add(self)
         self.clock = pygame.time.Clock()
+        self.pacer = Pacer()
         live = not (external or offscreen)
+        # As many frames a second as the screen shows, or 120 where that is not known.
+        self.frame_rate = chosen.get("frame_rate") or (screen_rate() if live else None) or 120
         self.sounds = Sounds(chosen.get("volume", 0.5), chosen.get("muted", False)) if live else None
         self.pad = Gamepad() if live else None
         self.record = None if external or bare else Record(data_folder())
@@ -124,6 +175,9 @@ class App:
         self.chart.animate = chosen.get("animate", True) and not bare
         self.chart.grid_step = chosen.get("grid_step", 0.0)
         self.tips = Tips(live, chosen.get("tips_seen", False))
+        self.kept = Kept()          # word of a flight that a crash left behind
+        self._saver = ThreadPoolExecutor(1, thread_name_prefix="autosave") if live else None
+        self._saving, self._saved_at, self._crashed, self._look_again = None, 0.0, False, live
 
         self.tab, self.paused, self.speed = chosen.get("tab", "Receiver"), False, 1.0
         self.cursor = None
@@ -137,8 +191,13 @@ class App:
         self._movie = None          # (process, path) while a GIF is being made
         self._owed = 0.0            # simulated time not yet flown
         self._step = 0
+        self._before = None         # where things were one physics step ago, to draw the moments in between
+        self._touched = True        # something happened that the panels have to show
+        self._column = self._column_key = self._strip = self._strip_key = None      # pictures of what stands still
+        self._column_controls, self._strip_controls = [], []
         self.deadline = None        # s of mission time at which an environment stops
         self.previous_best = None   # in the record, before the mission that just ended
+        self._own_settings = None   # the user's, while today's hunt flies with the standard ones
         self._dt = TICK
         self.now = 0.0              # s of real time shown, drives the weather marks
         if not external:
@@ -150,6 +209,22 @@ class App:
                 sim.start(sim.next_number())
         self._begin_mission()
         self._lay_out()
+        if live and self.record:
+            self._take_in_what_was_left()
+
+    def _take_in_what_was_left(self) -> None:
+        """Flights that were in the air when a window stopped go into the record, and the last one is offered."""
+        for flight in crash.left_behind():
+            try:
+                self.record.add(flight, flight.sim.preset)
+                self.kept = Kept(flight)
+            except OSError:
+                pass
+
+    @property
+    def holding(self) -> bool:
+        """A card on the chart is waiting for an answer, and the flight with it."""
+        return self.kept.shown(self) or self.tips.shown(self)
 
     # -- window -------------------------------------------------------------------
     @staticmethod
@@ -230,7 +305,13 @@ class App:
         """Fly mission ``number``, or the one after this."""
         self.close_flight()
         self._finish_mission()
-        self.sim.start(self.sim.next_number() if number is None else number)
+        self._drop_autosave()
+        number = self.sim.next_number() if number is None else number
+        if self._own_settings is not None and number != daily_number():
+            # Today's hunt had the settings everyone has; now the user's own are back.
+            preferences.restore_mission(self.sim, self._own_settings)
+            self._own_settings = None
+        self.sim.start(number)
         self._begin_mission()
 
     def fly_mission(self, number: int, hunt: bool | None = None) -> None:
@@ -251,6 +332,80 @@ class App:
             self.compare(flight)
         self.say(f"Mission {self.sim.number}, from the start.")
 
+    def fly_daily(self) -> None:
+        """Today's hunt: one map a day, with the standard settings, the same for everyone."""
+        self.close_flight()
+        if self._own_settings is None:
+            self._own_settings = preferences.mission_settings(self.sim)
+        self.sim.config.world.jammers, self.sim.config.world.jammer_speed = 1, 0.0
+        self.sim.config.radio.jammer_kind = "sweep"
+        self.sim.apply_preset("Custom")
+        self.retune()
+        self.fly_mission(daily_number(), hunt=True)
+        again = self.record is not None and self.record.flown(self.sim.number)
+        self.say("Today's hunt again, for practice: the first try is the one that counts." if again else
+                 "Today's hunt: the same jammer for everyone, with the standard settings.", 7)
+
+    def result_text(self) -> str:
+        """The result of the flight on the chart in one line, to pass on."""
+        sim, unit = self.sim, self.chart.unit
+        day = time.strftime("%d %b %Y", time.strptime(str(sim.number), "%Y%m%d")).lstrip("0") if self.is_daily else ""
+        what = f"hunt of {day}" if day else f"mission {sim.number}{', a hunt' if self.session.hunt else ''}"
+        clock = f"{int(sim.time) // 60}:{int(sim.time) % 60:02d}"
+        if not self.over:
+            how = f"in the air for {clock}"
+        elif sim.status == CAPTURED:
+            how = f"flew onto the jammer in {clock}" if len(sim.jammers) == 1 else f"flew onto all {len(sim.jammers)} jammers in {clock}"
+        elif sim.status == REPORTED:
+            how = f"reported it {say_distance(sim.guess_error, unit)} off in {clock}"
+        else:
+            how = f"{sim.status} after {clock}, {say_distance(sim.distance, unit)} short"
+        score = f"{whole(sim.hunt_score())} of 100" if self.session.hunt else f"score {whole(sim.score())}"
+        return f"Drone and jammer, {what}: {how}, {score}."
+
+    def copy_result(self) -> None:
+        text = self.result_text()
+        try:
+            if not pygame.scrap.get_init():
+                pygame.scrap.init()
+            pygame.scrap.put(pygame.SCRAP_TEXT, text.encode("utf-8") + b"\0")
+            self.say(f"Copied: {text}", 8)
+        except (pygame.error, AttributeError, NotImplementedError):
+            self.say(f"No clipboard here. {text}", 12)
+
+    @property
+    def is_daily(self) -> bool:
+        return self._home.hunt and self._home.sim.number == daily_number() and not self.watching
+
+    def _debrief(self) -> list[str]:
+        """What a finished hunt can teach: where the points went, and how good the bearing lines were."""
+        sim, unit, log = self._home.sim, self.chart.unit, self._home.bearing_log
+        limit, share = sim.config.world.mission_time_limit, 100 / len(sim.jammers)
+        mark = clock = close = 0.0
+        for find in sim.finds:      # the three things that cost points, in the order the score applies them
+            by_error, by_time = 0.5 ** (find.error / HALVING), 1 - 0.5 * min(find.time / limit, 1.0)
+            by_closeness = 0.5 + 0.5 * min(find.closest / STAND_OFF, 1.0)
+            mark += share * (1 - by_error)
+            clock += share * by_error * (1 - by_time)
+            close += share * by_error * by_time * (1 - by_closeness)
+        missing = share * int(sim.active.sum())
+        not_found = "the jammer not found" if len(sim.jammers) == 1 else "jammers not found"
+        losses = [f"{name} {points:.0f}" for name, points in (("the mark", mark), ("the clock", clock), ("coming close", close),
+                                                              (not_found, missing)) if points >= 0.5]
+        lines = [f"Points lost: {', '.join(losses)}." if losses else "No points lost: a perfect hunt."]
+        misses = [say_distance(miss_distance(origin, angle, place), unit) for origin, angle, place in log]
+        if not log:
+            lines.append("No bearing lines were drawn. O rules one along the lobe.")
+        elif len(log) == 1:
+            lines.append(f"The one bearing line passed {misses[0]} from the jammer. A second gives a crossing.")
+        else:
+            crossing = abs((log[-1][1] - log[-2][1] + math.pi / 2) % math.pi - math.pi / 2)
+            lines.append(f"The last two bearing lines passed {misses[-2]} and {misses[-1]} from the jammer, "
+                         f"crossing at {math.degrees(crossing):.0f}°.")
+            if math.degrees(crossing) < 40 and sim.guess_error > CLOSE_ENOUGH:
+                lines.append("Lines that cross at a wide angle pin a jammer down better: aim for 60° or more.")
+        return lines
+
     def set_jammers(self, count: int) -> None:
         """So many jammers, from the start of this same mission."""
         self.close_flight()
@@ -262,6 +417,7 @@ class App:
         session = self.session
         self._mission = self.sim.field      # a new one is made for every mission
         session.kept, session.mark, session.route, session.bearings = False, None, [], []
+        session.bearing_log, session.debrief = [], []
         session.by_hand = session.by_autopilot = 0.0
         session.preset = self.sim.preset
         self._owed, self._step, self._course = 0.0, 0, None
@@ -329,8 +485,11 @@ class App:
     def draw_bearing(self) -> None:
         """Rule a line from where the drone thinks it is towards what the antenna hears."""
         if self.flying:
-            self.session.bearings.append((self.sim.navigator.estimate.copy(), self.sim.finder.bearing))
+            sim = self.sim
+            self.session.bearings.append((sim.navigator.estimate.copy(), sim.finder.bearing))
             self.session.bearings = self.session.bearings[-12:]
+            # For the debrief: the line as drawn, and where the jammer it pointed at really was.
+            self.session.bearing_log.append((sim.navigator.estimate.copy(), sim.finder.bearing, sim.jammers[sim.loudest].copy()))
 
     def report(self) -> None:
         """End the hunt with the mark as the answer."""
@@ -352,12 +511,48 @@ class App:
         how = "Found one." if find.point is None else f"Reported, {say_distance(find.error, self.chart.unit)} off."
         self.say(f"{how} {left} more to find." if left > 1 else f"{how} One more to find.", 6)
 
+    def _autosave(self, wait: bool = False) -> None:
+        """Keep the flight in the air in a file, so that a crash or a power cut does not lose it.
+
+        The file is written by another thread from a snapshot, so no frame waits for it.
+        """
+        session, sim = self._home, self._home.sim
+        if self._saver is None or sim.status != FLYING or sim.time < 2 or (self._saving and not self._saving.done()):
+            return
+        self._saved_at = self.now
+        frozen = Flight.of(sim, session.recorder.readings,
+                           "Autopilot" if session.by_autopilot > session.by_hand else "You", session.hunt, True).frozen()
+        self._saving = self._saver.submit(self._write_autosave, frozen)
+        if wait:
+            self._saving.result()
+
+    @staticmethod
+    def _write_autosave(frozen) -> None:
+        try:
+            frozen.write(crash.autosave_path())
+        except OSError:
+            pass                # a full disk must not stop the flight
+
+    def _drop_autosave(self) -> None:
+        """The flight is over or given up: nothing is left to rescue."""
+        if self._saver is None:
+            return
+        if self._saving:
+            self._saving.result()
+        try:
+            crash.autosave_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def _finish_mission(self) -> None:
         """Keep the result of the user's own flight."""
         session, sim = self._home, self._home.sim
         if self.external or session.kept or sim.status == FLYING:
             return
         session.kept = True
+        self._drop_autosave()
+        if session.hunt:
+            session.debrief = self._debrief()
         flight = Flight.of(sim, session.recorder.readings,
                            "Autopilot" if session.by_autopilot > session.by_hand else "You", session.hunt)
         if self.record:     # a map flown before is practice: it sets no best
@@ -523,8 +718,14 @@ class App:
         return new
 
     # -- input ---------------------------------------------------------------------------
+    def refresh(self) -> None:
+        """Draw every part afresh in the next frame, whatever was kept from the last."""
+        self._touched = True
+
     def handle(self, event) -> None:
         ui = self.ui
+        if event.type != pygame.MOUSEMOTION:
+            self._touched = True
         if event.type == pygame.QUIT:
             self.closed = True
         elif event.type == pygame.VIDEORESIZE and not self.fullscreen:
@@ -541,7 +742,7 @@ class App:
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             ui.mouse = ui.press = self.cursor = self._pressed_at = event.pos
             ui.focus = None
-            if self.tips.covers(self, event.pos):
+            if self.tips.covers(self, event.pos) or self.kept.covers(self, event.pos):
                 pass                    # its buttons are controls like any other
             elif self.chart.rect.collidepoint(event.pos):
                 self._drag = "chart"
@@ -654,6 +855,8 @@ class App:
         elif command:
             if key == pygame.K_q:
                 self.closed = True
+            elif key == pygame.K_c and not self.external:
+                self.copy_result()
             elif key == pygame.K_s and not self.external:
                 self.save_flight()
             elif key == pygame.K_g and not self.external:
@@ -707,6 +910,8 @@ class App:
         """Leave whatever is on top."""
         if self.ui.focus is not None:
             self.ui.focus = None
+        elif self.kept.shown(self):
+            self.kept.dismiss()
         elif self.tips.shown(self):
             self.tips.finish()
         elif self.watching:
@@ -813,8 +1018,14 @@ class App:
             self._watch_movie()
         if self.pad:
             self._move_crosshair(dt)
-        if self.paused or self.tips.shown(self) or not self.flying:
+        if self.paused or self.holding or not self.flying:
+            self._before = None
             return
+        if self.now - self._saved_at > 5:
+            self._autosave()
+        if self._look_again and self.now > 25:      # a window that stopped just before this one started
+            self._look_again = False
+            self._take_in_what_was_left()
         session, sim = self.session, self.sim
         sim.precision = bool(self._modifiers() & pygame.KMOD_SHIFT) and self.ui.focus is None and not session.route
         steer = self.steering()
@@ -825,6 +1036,7 @@ class App:
         while self._owed >= TICK and sim.status == FLYING:
             self._owed -= TICK
             heading, throttle = self._course_now(steer)
+            self._before = (sim.position.copy(), sim.navigator.estimate.copy(), sim.obstacles.copy(), sim.jammers.copy())
             event = sim.advance(TICK, heading, throttle)
             if self.autopilot:
                 session.by_autopilot += TICK
@@ -879,11 +1091,21 @@ class App:
         if recorder.cursor is not None:
             return recorder.interpolated()
         last = recorder.readings[-1]
+        if self.over:       # the answer: the map as it was while every jammer was sending
+            return replace(last, active=np.ones_like(last.active))
         if self.external or self.watching:
             return last
         sim = self.sim
-        return replace(last, position=sim.position.copy(), estimate=sim.navigator.estimate.copy(),
-                       velocity=sim.velocity.copy(), obstacles=sim.obstacles.copy(), bearing=sim.finder.bearing,
+        now = (sim.position, sim.navigator.estimate, sim.obstacles, sim.jammers)
+        if self._before is not None and sim.status == FLYING and len(self._before[2]) == len(sim.obstacles):
+            # Physics runs at 60 steps a second whatever the screen does: show the moment
+            # between the last two steps that the clock has reached.
+            part = min(self._owed / TICK, 1.0)
+            now = [then + (new - then) * part for then, new in zip(self._before, now)]
+        else:
+            now = [state.copy() for state in now]
+        return replace(last, position=now[0], estimate=now[1], velocity=sim.velocity.copy(), obstacles=now[2],
+                       jammers=now[3], active=sim.active.copy(), bearing=sim.finder.bearing,
                        obstacle_velocity=sim.obstacle_velocity.copy())
 
     def draw(self) -> None:
@@ -905,22 +1127,66 @@ class App:
             seconds = moment.time if recorder.cursor is not None or not self.over else math.inf
             chart.rival = (*self.rival.place(seconds), self.rival_name())
         chart.crosshair = self._by_pad
-        cursor = self.cursor if not self._drag and not self.tips.covers(self, self.cursor) else None
+        on_card = self.tips.covers(self, self.cursor) or self.kept.covers(self, self.cursor)
+        cursor = self.cursor if not self._drag and not on_card else None
         chart.draw(target, moment, self.now, cursor)
         if self.column_rect:
-            self.panel.draw(target, self.column_rect, steady, self._telemetry(recorder.reading if still else None))
+            self._draw_column(target, steady, self._telemetry(recorder.reading if still else None))
         else:
             self.panel.draw_headline(target, self.top_rect, steady)
-        speed = recorder.draw(target, self.strip_rect, self.edges, self.ui,
-                              None if self.external or self.watching else self.speed, self.over, self.bare, self.rival)
-        if speed:
-            self.speed = speed
-        self.panel.draw_number(target, self.strip_rect, self.edges)
+        self._draw_strip(target)
         if not self.bare:
             self._draw_notice(target, moment)
-            self.tips.draw(target, self, moment)
+            if self.kept.shown(self):       # first things first: the notes wait
+                self.kept.draw(target, self)
+            else:
+                self.tips.draw(target, self, moment)
         self.ui.end_frame()
+        self._touched = False
         self._times.append(time.perf_counter() - started)
+
+    def _in_use(self, rect) -> bool:
+        """Does this part of the window have to be drawn afresh, whatever it shows?"""
+        ui = self.ui
+        return (self._touched or self.offscreen or ui.active is not None or ui.focus is not None
+                or ui.typing is not None or bool(self.cursor and rect.collidepoint(self.cursor)))
+
+    def _draw_column(self, target, steady, frame) -> None:
+        """The panel changes a few times a second, so most frames show the picture of the last time.
+
+        Only the bars of the gauges glide, and those are drawn over it.
+        """
+        # A little more than the column: axis labels of the receiver stand in its margin.
+        rect, ui = self.column_rect.inflate(self.pen.px(48), self.pen.px(8)).clip(target.get_rect()), self.ui
+        key = (id(steady), id(frame), id(self._mission), self.tab, self.theme.name, self.pen.scale, tuple(rect),
+               int(5 * self.now))           # and five times a second in any case
+        if key != self._column_key or self._in_use(rect) or rect.width < 1:
+            first = len(ui.shown_now)
+            self.panel.draw(target, self.column_rect, steady, frame)
+            self._column_controls = ui.shown_now[first:]
+            self._column, self._column_key = (target.subsurface(rect).copy() if rect.width > 0 else None), key
+        else:
+            target.blit(self._column, rect)
+            ui.shown_now.extend(self._column_controls)
+            self.panel.draw_bars(target)
+
+    def _draw_strip(self, target) -> None:
+        """The flight recorder, drawn afresh when a reading was added or the mouse is on it."""
+        rect, ui, recorder = self.strip_rect.clip(target.get_rect()), self.ui, self.recorder
+        key = (len(recorder.readings), recorder.cursor, recorder.playing, self.speed, id(self._mission), id(self.rival),
+               self.sim.number, self.theme.name, self.pen.scale, tuple(rect), self.over, int(5 * self.now))
+        if key != self._strip_key or self._in_use(rect) or rect.width < 1:
+            first = len(ui.shown_now)
+            speed = recorder.draw(target, self.strip_rect, self.edges, ui,
+                                  None if self.external or self.watching else self.speed, self.over, self.bare, self.rival)
+            if speed:
+                self.speed = speed
+            self.panel.draw_number(target, self.strip_rect, self.edges)
+            self._strip_controls = ui.shown_now[first:]
+            self._strip, self._strip_key = (target.subsurface(rect).copy() if rect.width > 0 else None), key
+        else:
+            target.blit(self._strip, rect)
+            ui.shown_now.extend(self._strip_controls)
 
     def _draw_notice(self, target, moment) -> None:
         pen, theme, rect = self.pen, self.theme, self.chart.rect
@@ -933,13 +1199,15 @@ class App:
             lines.append("Replay. The mission is over." if self.over else "Looking back. The live flight waits.")
         if self.rival and self.chart.blind:
             lines.append("The other flight is shown once the hunt is over.")
+        if self.session.debrief and self.over and self.recorder.cursor is None:
+            lines += self.session.debrief
         if self._movie:
             lines.append("Making the GIF. You can go on flying.")
         if self.now < self._notice_until:
             lines.append(self._notice)
         if self.timing:
             busy = 1e3 * float(np.median(self._times)) if self._times else 0.0
-            lines.append(f"{self.clock.get_fps():.0f} frames a second, {busy:.1f} ms to draw")
+            lines.append(f"{self.pacer.rate:.0f} of {self.frame_rate} frames a second, {busy:.1f} ms to draw each")
         lines = [pen.fit(line, "body", rect.width - pen.px(48)) for line in lines]
         if not lines:
             return
@@ -964,13 +1232,24 @@ class App:
         """Fly until the window is closed."""
         try:
             while not self.closed:
-                dt = min(self.clock.tick(60) / 1000, 0.25)
+                # A window nobody can see needs no more than a tick now and then.
+                dt = min(self.pacer.wait(self.frame_rate if pygame.display.get_active() else 10), 0.25)
                 self._pump()
                 self.update(dt)
                 self.draw()
                 pygame.display.flip()
+        except Exception as problem:
+            # Keep what can be kept, say where it is, and let the error be seen.
+            self._crashed = True
+            if self._saving:
+                self._saving.result()
+            self._autosave(wait=True)
+            crash.say_so(crash.write_report(self, problem), crash.autosave_path().exists())
+            raise
         finally:
-            self._finish_mission()
+            if not self._crashed:
+                self._finish_mission()
+                self._drop_autosave()
             self._save_preferences()
             self.close()
 
@@ -1013,6 +1292,9 @@ class App:
     def close(self) -> None:
         self.closed = True
         self.chart.close()
+        if self._saver:
+            self._saver.shutdown(wait=True)
+            self._saver = None
         if self.sounds:
             self.sounds.close()
         if self.pad:
@@ -1026,12 +1308,13 @@ class App:
     def _save_preferences(self) -> None:
         chosen = {"theme": self.theme_key(), "unit": self.chart.unit, "animate": self.chart.animate,
                   "grid_step": self.chart.grid_step, "text_size": self.text_size, "tab": self.tab,
+                  "frame_rate": self.frame_rate,
                   "hunt": self._home.hunt, "tips_seen": self.tips.seen,
                   "volume": self.sounds.volume if self.sounds else 0.5,
                   "muted": self.sounds.muted if self.sounds else False}
         before = preferences.load()
-        if self._remember:
-            chosen["mission"] = preferences.mission_settings(self._home.sim)
+        if self._remember:      # the user's own, also while today's hunt flies with the standard ones
+            chosen["mission"] = self._own_settings or preferences.mission_settings(self._home.sim)
         else:               # this session was set up from outside: what was chosen before stays
             chosen["hunt"] = before.get("hunt", False)
             if "mission" in before:

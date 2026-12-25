@@ -7,6 +7,7 @@ above it the ground climbs through yellow and brown towards the jammer.
 from __future__ import annotations
 
 import math
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -20,22 +21,27 @@ INTERVAL = 5.0          # dB between contours
 SAFE_TINTS = 3          # land tints below the zero contour
 
 
-def _basis(at, nodes):
-    """Cubic B-spline weights, and their slopes, for sampling a grid at ``at``."""
+def _spline(at, nodes):
+    """Where each sample takes its four grid values from, with their cubic B-spline weights and slopes."""
     at = np.clip(np.asarray(at, dtype=np.float32), 0, nodes - 1)
     cell = np.minimum(at.astype(int), nodes - 2)
-    t = at - cell
-    weights = np.stack([(1 - t) ** 3, 3 * t ** 3 - 6 * t ** 2 + 4,
-                        -3 * t ** 3 + 3 * t ** 2 + 3 * t + 1, t ** 3], axis=1) / 6
-    slopes = np.stack([-(1 - t) ** 2, 3 * t ** 2 - 4 * t, -3 * t ** 2 + 2 * t + 1, t ** 2], axis=1) / 2
-    rows = np.arange(len(at))
-    value = np.zeros((len(at), nodes), dtype=np.float32)
-    slope = np.zeros_like(value)
-    for k in range(4):
-        column = np.clip(cell - 1 + k, 0, nodes - 1)
-        np.add.at(value, (rows, column), weights[:, k])
-        np.add.at(slope, (rows, column), slopes[:, k])
-    return value, slope
+    t = (at - cell)[:, None]
+    weights = np.hstack([(1 - t) ** 3, 3 * t ** 3 - 6 * t ** 2 + 4, -3 * t ** 3 + 3 * t ** 2 + 3 * t + 1, t ** 3]) / 6
+    slopes = np.hstack([-(1 - t) ** 2, 3 * t ** 2 - 4 * t, -3 * t ** 2 + 2 * t + 1, t ** 2]) / 2
+    index = np.clip(cell[:, None] - 1 + np.arange(4), 0, nodes - 1)
+    return index, weights.astype(np.float32), slopes.astype(np.float32)
+
+
+# Each sample needs only four values of the grid, so these add four weighted copies
+# where a matrix product would multiply by a matrix that is nearly all zeros.
+def _rows(grid, index, weights):
+    """Sample a grid along its first axis."""
+    return sum(grid[index[:, k]] * weights[:, k, None] for k in range(4))
+
+
+def _columns(grid, index, weights):
+    """Sample a grid along its second axis."""
+    return sum(grid[:, index[:, k]] * weights[:, k] for k in range(4))
 
 
 @dataclass
@@ -62,12 +68,12 @@ def paint(height, size: float, view: tuple, side: int, theme: Theme, label_from=
     pixel = (x1 - x0) / side
     columns = x0 + (np.arange(side) + 0.5) * pixel
     rows = y1 - (np.arange(side) + 0.5) * (y1 - y0) / side
-    bx, dx = _basis(columns * per_metre, nodes)
-    by, dy = _basis(rows * per_metre, nodes)
-    left = by @ height
-    z = left @ bx.T
-    slope_x = (left @ dx.T) * per_metre             # dB per metre, eastward
-    slope_y = ((dy @ height) @ bx.T) * per_metre    # dB per metre, northward
+    across, wx, dx = _spline(columns * per_metre, nodes)
+    down, wy, dy = _spline(rows * per_metre, nodes)
+    left = _rows(height, down, wy)
+    z = _columns(left, across, wx)
+    slope_x = _columns(left, across, dx) * per_metre                        # dB per metre, eastward
+    slope_y = _columns(_rows(height, down, dy), across, wx) * per_metre     # dB per metre, northward
 
     # Tint by altitude band, with a little of the smooth ramp left in.
     tints = tint_table(theme)
@@ -101,8 +107,8 @@ def paint(height, size: float, view: tuple, side: int, theme: Theme, label_from=
 
     # The limit and the labels need geometry rather than pixels.
     axis = np.linspace(0, size, 2 * nodes - 1)
-    fb, _ = _basis(axis * per_metre, nodes)
-    fine_grid = fb @ height @ fb.T
+    fine, weights, _ = _spline(axis * per_metre, nodes)
+    fine_grid = _columns(_rows(height, fine, weights), fine, weights)
     limit = [line for line in contour_generator(axis, axis, fine_grid).lines(0.0) if len(line) > 8]
     return Relief(pixels, view, limit, _place_labels(fine_grid, axis, size, label_from))
 
@@ -143,8 +149,14 @@ def _place_labels(grid, axis, size, origin):
 class Painter:
     """Runs a slow picture function in the background so that no frame stalls on it."""
 
-    def __init__(self, function, wait: bool = False):
-        self.function, self.wait = function, wait
+    def __init__(self, function, wait: bool = False, every: float = 0.0):
+        """``every`` is the least time between two pictures, in seconds.
+
+        Something that changes all the time, like the shadow of a moving obstacle,
+        would otherwise keep a processor busy for a difference nobody sees.
+        """
+        self.function, self.wait, self.every = function, wait, every
+        self._started = -math.inf
         self.picture = None
         self.version = 0
         self._key = None
@@ -163,7 +175,8 @@ class Painter:
             if self.wait or self.picture is None:
                 self.picture, self._key = self.function(*arguments), key
                 self.version += 1
-            else:
+            elif time.perf_counter() - self._started >= self.every:
+                self._started = time.perf_counter()
                 self._pending = (key, self._pool.submit(self.function, *arguments))
         return self.picture
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -26,6 +27,51 @@ ENDINGS = (FLYING, CAPTURED, NO_ENERGY, NO_TIME, REPORTED)
 EVENTS = ("", "collision", *ENDINGS[1:], "found")
 NUMBERS = ("time", "distance", "jammer_dbm", "cn0", "bearing", "bearing_spread", "energy", "hour")
 PAIRS = ("position", "estimate", "velocity", "wind")
+
+
+def replace_file(path: Path, write) -> None:
+    """Write a file so that it is either the old one or the new one, never half of each.
+
+    ``write`` gets an open binary file.  The new contents go beside the old and take
+    their place in one step once they are complete.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(f".{path.name}.{os.getpid()}.part")
+    try:
+        with open(part, "wb") as file:
+            write(file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(part, path)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+@dataclass
+class Frozen:
+    """A flight as it was at one moment.  Readings never change once made, so the list is enough."""
+
+    about: str
+    readings: list
+    shadow: np.ndarray
+
+    def write(self, path) -> Path:
+        path, readings = Path(path), self.readings
+        if path.suffix != SUFFIX:
+            path = path.with_name(path.name + SUFFIX)
+        arrays = {name: np.array([getattr(r, name) for r in readings]) for name in (*NUMBERS, *PAIRS)}
+        arrays.update(
+            about=np.array(self.about), shadow=self.shadow.astype(np.float32),
+            index=np.array([r.index for r in readings]),
+            jammers=np.array([r.jammers for r in readings]), active=np.array([r.active for r in readings]),
+            obstacles=np.array([r.obstacles for r in readings], dtype=np.float32),
+            obstacle_velocity=np.array([r.obstacle_velocity for r in readings], dtype=np.float32),
+            gps=np.array([GPS_STATES.index(r.gps) for r in readings], dtype=np.uint8),
+            event=np.array([EVENTS.index(r.event) for r in readings], dtype=np.uint8),
+            state=np.array([WEATHER_STATES.index(r.weather_state) for r in readings], dtype=np.uint8),
+            weather=np.array([[r.weather[k] for k in WEATHER_PARAMS] for r in readings]))
+        replace_file(path, lambda file: np.savez_compressed(file, **arrays))     # a file object, or NumPy adds ".npz"
+        return path
 
 
 class FlightError(ValueError):
@@ -73,9 +119,11 @@ class Flight:
 
     # -- file ---------------------------------------------------------------------
     def save(self, path) -> Path:
-        path, sim, readings = Path(path), self.sim, self.readings
-        if path.suffix != SUFFIX:
-            path = path.with_name(path.name + SUFFIX)
+        return self.frozen().write(path)
+
+    def frozen(self) -> Frozen:
+        """Everything a file needs, taken now, so that another thread can write it while the flight goes on."""
+        sim = self.sim
         about = {
             "version": VERSION, "saved": time.strftime("%Y-%m-%d %H:%M"), "pilot": self.pilot, "hunt": self.hunt,
             "cut_short": self.cut_short, "number": sim.number, "frame_seed": sim.frame_seed, "status": sim.status,
@@ -84,21 +132,7 @@ class Flight:
             "finds": [[f.index, f.time, f.error, None if f.point is None else f.point.tolist(), f.closest]
                       for f in sim.finds],
             "config": asdict(sim.config)}
-        arrays = {name: np.array([getattr(r, name) for r in readings]) for name in (*NUMBERS, *PAIRS)}
-        arrays.update(
-            about=np.array(json.dumps(about)), shadow=sim.field.shadow.astype(np.float32),
-            index=np.array([r.index for r in readings]),
-            jammers=np.array([r.jammers for r in readings]), active=np.array([r.active for r in readings]),
-            obstacles=np.array([r.obstacles for r in readings], dtype=np.float32),
-            obstacle_velocity=np.array([r.obstacle_velocity for r in readings], dtype=np.float32),
-            gps=np.array([GPS_STATES.index(r.gps) for r in readings], dtype=np.uint8),
-            event=np.array([EVENTS.index(r.event) for r in readings], dtype=np.uint8),
-            state=np.array([WEATHER_STATES.index(r.weather_state) for r in readings], dtype=np.uint8),
-            weather=np.array([[r.weather[k] for k in WEATHER_PARAMS] for r in readings]))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "wb") as file:          # a file object, or NumPy would add ".npz"
-            np.savez_compressed(file, **arrays)
-        return path
+        return Frozen(json.dumps(about), list(self.readings), sim.field.shadow)
 
     @classmethod
     def load(cls, path) -> Flight:

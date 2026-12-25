@@ -9,7 +9,7 @@ from ..flight import Flight, FlightError
 from .record import Record
 from .recorder import clock_text
 from .theme import mix
-from .units import say_distance
+from .units import say_distance, whole
 
 GROUPS = ("Hunts", "By hand", "Autopilot")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -73,7 +73,7 @@ class RecordTab:
             return "Only repeats so far. A hunt counts the first time its map is flown."
         found, best = sum(e.found for e in counted), max(counted, key=lambda e: e.score)
         flown = f"{len(counted)} {'hunt' if group == 'Hunts' else 'mission'}{'s' if len(counted) > 1 else ''}"
-        words = f"{flown}, {found} found. Best score {best.score:.0f}, on mission {best.mission}."
+        words = f"{flown}, {found} found. Best score {whole(best.score)}, on mission {best.mission}."
         return words + (" Repeats, in brackets, do not count." if len(counted) < len(entries) else "")
 
     def _draw_scores(self, target, rect, entries, group) -> str | None:
@@ -107,7 +107,7 @@ class RecordTab:
             pygame.draw.circle(target, theme.ink, [round(v) for v in at], pen.px(8), max(1, pen.px(1.4)))
             if clicked:
                 self.chosen = entry
-            return f"Mission {entry.mission} on {say_when(entry.when)}: score {entry.score:.0f}, {self._result(entry).lower()}."
+            return f"Mission {entry.mission} on {say_when(entry.when)}: score {whole(entry.score)}, {self._result(entry).lower()}."
         return None if all(e.found for e in shown) else "Hollow dots: the jammer was not found." if over else None
 
     def _result(self, entry) -> str:
@@ -135,7 +135,7 @@ class RecordTab:
             if chosen or over:
                 pygame.draw.rect(target, theme.ink if chosen else mix(theme.paper, theme.ink, 0.08), line)
             ink = theme.paper if chosen else theme.ink
-            score = f"{entry.score:.0f}" if any(entry is e for e in counted) else f"({entry.score:.0f})"
+            score = whole(entry.score) if any(entry is e for e in counted) else f"({whole(entry.score)})"
             cells = (str(entry.mission), say_when(entry.when), self._result(entry), clock_text(entry.seconds), score)
             for (name, part), words in zip(columns, cells):
                 if name == "Score":
@@ -166,7 +166,7 @@ class RecordTab:
             words = f"Mission {entry.mission}, flown on {say_when(entry.when)} with {entry.difficulty.lower()} settings."
         pen.text(target, pen.fit(words, "note", rect.width), rect.topleft, "note", theme.quiet)
         y, gap, tall = rect.y + pen.height("note") + pen.px(4), pen.px(8), pen.px(29)
-        third, half = (rect.width - 2 * gap) // 3, (rect.width - gap) // 2
+        third = (rect.width - 2 * gap) // 3
 
         def button(name, x, y, width, label, usable=True, chosen=False):
             ui.locked = not usable
@@ -194,12 +194,14 @@ class RecordTab:
                 self._compare(entry, path)
         y += tall + pen.px(5)
         usable = path is not None or entry is None
-        if button("save", rect.x, y, half, "Save the flight", usable):
+        if button("save", rect.x, y, third, "Save the flight", usable):
             flight = self._load(path) if entry else app.this_flight()
             if flight:
                 app.save_flight(flight)
+        if button("copy", rect.x + 2 * (third + gap), y, third, "Copy the result", entry is None):
+            app.copy_result()
         making = app._movie is not None
-        if button("gif", rect.x + half + gap, y, half, "Making the GIF" if making else "Make a GIF", usable and not making):
+        if button("gif", rect.x + third + gap, y, third, "Making the GIF" if making else "Make a GIF", usable and not making):
             flight = self._load(path) if entry else app.this_flight()
             if flight:
                 app.make_gif(flight)
@@ -241,7 +243,7 @@ class RecordTab:
                 f"{clock_text(f.sim.time)}, {say_distance(f.sim.distance_flown, unit)}"),
                 ("Without GPS", lambda f: f"{f.seconds_without_gps:.0f} s")]
         if mine.hunt == other.hunt:         # a hunt is scored from 0 to 100, a flight on another scale
-            rows.append(("Hunt score" if mine.hunt else "Score", lambda f: f"{f.score:.0f}"))
+            rows.append(("Hunt score" if mine.hunt else "Score", lambda f: whole(f.score)))
         for i, (label, figure) in enumerate(rows):
             y = rect.y + (i + 1) * tall + 2
             pen.text(target, label, (rect.x, y), "body", theme.quiet)

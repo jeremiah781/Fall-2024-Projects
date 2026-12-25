@@ -17,9 +17,10 @@ from .preferences import TEXT_SIZES
 from .record_tab import RecordTab
 from .recorder import clock_text
 from .theme import THEMES, mix
-from .units import GRID_CHOICES, UNITS, say_distance
+from .units import GRID_CHOICES, UNITS, say_distance, whole
 
 JAMMER_PACE = 3.0           # m/s, when the jammers are on the move
+FRAME_RATES = (30, 60, 120)
 MISSION_KEYS = (            # an environment keeps these to itself
     ("Click", "Fly there; Shift adds a point"),
     ("Arrows, W A S D", "Fly by hand; Shift is slow"),
@@ -34,6 +35,7 @@ MISSION_KEYS = (            # an environment keeps these to itself
     ("J", "Next jammer waveform"),
     ("V  F1", "Sound, show the tips"),
     ("Ctrl+S  Ctrl+G", "Save the flight, make a GIF"),
+    ("Ctrl+C", "Copy the result to pass on"),
 )
 VIEW_KEYS = (
     ("Space  L", "Pause or replay, back to live"),
@@ -61,8 +63,8 @@ def headline(app, reading) -> tuple[str, str, bool]:
     if app.recorder.cursor is None and app.over:
         flown, count = f"{clock_text(sim.time)} and {say_distance(sim.distance_flown, unit)}", len(sim.jammers)
         points = sim.hunt_score() if app.session.hunt else sim.score()
-        score = f"Hunt score {points:.0f} of 100" if app.session.hunt else f"Score {points:.0f}"
-        score += "." if app.watching or app.previous_best is None else f", best {max(points, app.previous_best):.0f}."
+        score = f"Hunt score {whole(points)} of 100" if app.session.hunt else f"Score {whole(points)}"
+        score += "." if app.watching or app.previous_best is None else f", best {whole(max(points, app.previous_best))}."
         if sim.status == REPORTED:
             off = say_distance(sim.guess_error, unit)
             if count == 1:
@@ -102,6 +104,7 @@ class Panel:
         self.app = app
         self.record = RecordTab(app)
         self.legend_page = "Symbols"
+        self._bars: list = []       # the gauges drawn last: what each bar shows, and where
         self._tall = 30             # px, height of a control in the forms
 
     def scroll(self, clicks: float) -> None:
@@ -110,6 +113,7 @@ class Panel:
 
     def draw(self, target, rect, reading, frame) -> None:
         pen = self.app.pen
+        self._bars = []
         if self.app.tab not in tabs_of(self.app):
             self.app.tab = "Receiver"
         y = self.draw_headline(target, rect, reading)
@@ -220,6 +224,14 @@ class Panel:
                     pygame.draw.rect(target, theme.jam if a != b else mix(theme.rule, theme.nav, 0.45),
                                      (left, bar.y, right - left - 1, bar.height))
                 continue
+            self._bars.append((label, value, low, high, limit, alarm, bar))
+        self.draw_bars(target)
+        return rect.y + len(rows) * step
+
+    def draw_bars(self, target) -> None:
+        """The bars of the gauges, which glide to a new value and so are drawn in every frame."""
+        app, pen, theme = self.app, self.app.pen, self.app.theme
+        for label, value, low, high, limit, alarm, bar in self._bars:
             pygame.draw.rect(target, theme.rule, bar)
             if value is None:
                 continue
@@ -231,7 +243,6 @@ class Panel:
             if limit is not None:
                 x = at(limit)
                 pygame.draw.rect(target, theme.ink, (x - 1, bar.y - pen.px(4), max(2, pen.px(2)), bar.height + 2 * pen.px(4)))
-        return rect.y + len(rows) * step
 
     # -- tabs -----------------------------------------------------------------------
     def _draw_tabs(self, target, rect) -> int:
@@ -351,15 +362,18 @@ class Panel:
                 "These are the settings of the saved flight. The chart is yours."
             note = pen.text(target, pen.fit(words, "note", rect.width), (rect.x, y), "note", app.theme.quiet)
             y = note.bottom + pen.px(6)
-        line = min(pen.px(35), (rect.bottom - y - 2 * apart) // 17)
+        line = min(pen.px(35), (rect.bottom - y - 2 * apart) // 18)
         self._tall = min(pen.px(30), line - 3)
         ui.locked = app.external or app.watching
 
         if not app.external:
-            game = "Hunt the jammer" if app.session.hunt else "Free flight"
-            picked = ui.choice(target, "game", self._row(target, rect, y, "Game"), ("Free flight", "Hunt the jammer"), game)
+            game = "Today's hunt" if app.is_daily else "Hunt" if app.session.hunt else "Free flight"
+            picked = ui.choice(target, "game", self._row(target, rect, y, "Game"), ("Free flight", "Hunt", "Today's hunt"), game)
             if picked and picked != game:
-                app.set_hunt(picked == "Hunt the jammer")
+                if picked == "Today's hunt":
+                    app.fly_daily()
+                else:
+                    app.set_hunt(picked == "Hunt")
                 return                      # everything below belongs to the last mission
             y += line
         picked = ui.choice(target, "preset", self._row(target, rect, y, "Difficulty"), tuple(PRESETS), sim.preset)
@@ -426,6 +440,12 @@ class Panel:
         if picked:
             app.text_size = picked
         y += line
+        if not (app.external or app.offscreen):
+            current = app.frame_rate if app.frame_rate in FRAME_RATES else None     # else it follows the screen
+            picked = ui.choice(target, "rate", self._row(target, rect, y, "Frames a second"), FRAME_RATES, current)
+            if picked:
+                app.frame_rate = picked
+            y += line
         picked = ui.choice(target, "unit", self._row(target, rect, y, "Distance in"), tuple(UNITS), chart.unit)
         if picked:
             chart.unit, chart.grid_step = picked, 0.0
@@ -473,7 +493,7 @@ class Panel:
         entries = (
             ("Drone", self._show_drone), ("Where it thinks it is", self._show_belief),
             ("Path flown and believed", self._show_paths), ("Compass, 3 means 030°", self._show_compass),
-            ("Jammer", self._show_jammer), ("Where the signal comes from", self._show_bearing),
+            ("Jammer", self._show_jammer), ("Direction of the signal", self._show_bearing),
             ("Edge of usable GPS", self._show_limit), ("Height lines, every 5 dB", self._show_contours),
             ("Obstacle, blocks radio", self._show_obstacle), ("Moving obstacle", self._show_moving),
             ("Rain and wind", self._show_weather), ("Wind, 8 m/s to 090°", self._show_barb),

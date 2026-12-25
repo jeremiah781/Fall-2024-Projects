@@ -456,6 +456,7 @@ class Simulation:
         self.navigator.update(self.position, velocity, float(effective_cn0(self.jammer_dbm, radio)),
                               self.weather.now["fog_density"], radio, dt)
         self.cn0 = self.navigator.cn0
+        self.loudest = int(loudest)         # the jammer the direction finder points at
         gap = self.jammers[loudest] - self.position
         self.distance = self._nearest()[1]
         self.finder.update(math.atan2(gap[1], gap[0]), self.jammer_dbm, wall,

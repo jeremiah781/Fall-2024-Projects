@@ -268,3 +268,18 @@ def test_a_late_report_counts_when_the_battery_is_empty():
     assert sim.status == "battery empty" and not sim.finds
     sim.report(sim.jammer + [30.0, 0.0], late=True)
     assert sim.status == REPORTED and sim.guess_error == pytest.approx(30)
+
+
+def test_a_file_is_the_old_one_or_the_new_one(tmp_path):
+    from drone_jammer.flight import replace_file
+    path = tmp_path / "deep" / "settings.json"
+    replace_file(path, lambda file: file.write(b"old"))
+
+    def fail_half_way(file):
+        file.write(b"ne")
+        raise OSError("the disk is full")
+    with pytest.raises(OSError, match="full"):
+        replace_file(path, fail_half_way)
+    assert path.read_bytes() == b"old" and [p.name for p in path.parent.iterdir()] == ["settings.json"]
+    replace_file(path, lambda file: file.write(b"new"))
+    assert path.read_bytes() == b"new"
