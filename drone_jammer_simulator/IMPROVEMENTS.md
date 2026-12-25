@@ -4,9 +4,9 @@
 
 `DroneJammerEnv` was one 4,000-line class doing five jobs: a Gymnasium environment, a radio simulator, a weather system, a game with an autopilot, and a pygame dashboard. A drone starts in the middle of a square kilometre and has to reach a hidden jammer. On the way the script synthesises a telemetry signal carrying the drone's position, adds jammer noise, computes a spectrogram, decodes the position again, and shows all of it.
 
-The idea is good. The two versions you pasted differ: the second is newer and about twice as long, so I treated it as the current one and checked the first only for features the second had lost.
+The idea was good. There were two versions of the script: the second is newer and about twice as long, so it counts as the original here, and the first was checked only for features the second had lost.
 
-The main problem was not the looks. **The jammer had no effect on anything you could see**, because errors in the radio chain hid one another. Every number in the "before" column below was measured by running your script, not guessed.
+The main problem was not the looks. **The jammer had no effect on anything you could see**, because errors in the radio chain hid one another. Every number in the "before" column below was measured by running the original script, not guessed.
 
 | Measured on the original | Before | Now |
 | --- | --- | --- |
@@ -163,7 +163,7 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 
 ## Worth knowing
 
-- Rain and fog weaken the jammer by up to 6 dB together. Your script did this too and it makes a better game, but over a kilometre the real effect at this frequency is close to nothing.
+- Rain and fog weaken the jammer by up to 6 dB together. The original script did this too and it makes a better game, but over a kilometre the real effect at this frequency is close to nothing.
 - Numbers in the tables were measured on a four-core machine without a graphics card. Frame times on yours will differ.
 | 102 | **Training on several cores.** `examples/train.py --cores 4` flies the practice missions in four processes and gives the same agent, bit for bit, as one core. With the radio picture left out of practice, the usual run takes a quarter of a minute where it took 39 s, and 5 s on four cores. |
 | 103 | **An agent that hunts by radio alone.** `examples/hunt_by_radio.py` is told nothing but what the radio hears and works out where the jammer is from how loud it gets. |
