@@ -1,0 +1,148 @@
+name: Drone and jammer
+
+# The repository holds other projects, so only changes to this one start a run.
+# GitHub does not apply the path filter to a pushed tag: a tag drone-jammer-v...
+# always starts a run, and that run ends by attaching the apps to a release.
+on:
+  push:
+    branches: ["**"]
+    tags: ["drone-jammer-v*"]
+    paths:
+      - drone_jammer_simulator/**
+      - .github/workflows/drone-jammer.yml
+  pull_request:
+    paths:
+      - drone_jammer_simulator/**
+      - .github/workflows/drone-jammer.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SDL_VIDEODRIVER: dummy
+  SDL_AUDIODRIVER: dummy
+
+jobs:
+  lint:
+    name: Ruff
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install ruff
+      - run: ruff check --no-cache drone_jammer_simulator
+
+  test:
+    name: Tests, ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        # 3.10 is the oldest Python the package allows and 3.13 the one it is written on.
+        # From 3.14 on pygame-ce takes the place of pygame: another library, so it is tested too.
+        python: ["3.10", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: drone_jammer_simulator/pyproject.toml
+      - name: Install
+        run: python -m pip install -e "drone_jammer_simulator[test]"
+      - name: Test
+        working-directory: drone_jammer_simulator     # one test looks for examples/ from here
+        run: python -m pytest
+
+  app:
+    name: App, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archive: Drone-and-jammer-linux-x86_64.tar.gz
+          - os: windows-latest
+            archive: Drone-and-jammer-windows-x86_64.zip
+          - os: macos-latest
+            archive: Drone-and-jammer-macos-arm64.zip
+    defaults:
+      run:
+        working-directory: drone_jammer_simulator/packaging
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: drone_jammer_simulator/pyproject.toml
+      - name: Install
+        run: python -m pip install -e .. pyinstaller
+      - name: Build
+        run: pyinstaller drone_and_jammer.spec
+      - name: Check that the app starts
+        run: python check_app.py
+      # tar and ditto keep the links and the right to run a file, which a plain zip loses.
+      - name: Pack for Linux
+        if: runner.os == 'Linux'
+        run: tar -czf ${{ matrix.archive }} -C dist "Drone and jammer"
+      - name: Pack for Windows
+        if: runner.os == 'Windows'
+        run: python -m zipfile -c ${{ matrix.archive }} "dist/Drone and jammer"
+      - name: Pack for macOS
+        if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent "dist/Drone and jammer.app" ${{ matrix.archive }}
+      - uses: actions/upload-artifact@v7
+        with:
+          path: drone_jammer_simulator/packaging/${{ matrix.archive }}
+          archive: false          # the download is the packed app itself, under its own name
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/drone-jammer-v')
+    needs: [lint, test, app]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: Drone-and-jammer-*
+          path: apps
+          skip-decompress: true     # or the two zips would arrive unpacked
+      - name: Attach the apps to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Each app arrives alone in a folder that has the name the app should have.
+          mkdir release
+          for folder in apps/*/; do
+            mv "$folder"* "release/$(basename "$folder")"
+          done
+          gh release view "$TAG" > /dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --title "Drone and jammer ${TAG#drone-jammer-v}" \
+              --notes "The window as an app for Linux, Windows and macOS. How to open it: drone_jammer_simulator/README.md"
+          gh release upload "$TAG" release/* --clobber

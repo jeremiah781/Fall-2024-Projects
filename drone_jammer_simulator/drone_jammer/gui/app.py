@@ -366,9 +366,12 @@ class App:
     def copy_result(self) -> None:
         text = self.result_text()
         try:
-            if not pygame.scrap.get_init():
-                pygame.scrap.init()
-            pygame.scrap.put(pygame.SCRAP_TEXT, text.encode("utf-8") + b"\0")
+            if hasattr(pygame.scrap, "put_text"):       # pygame-ce; the calls below are on their way out there
+                pygame.scrap.put_text(text)
+            else:
+                if not pygame.scrap.get_init():
+                    pygame.scrap.init()
+                pygame.scrap.put(pygame.SCRAP_TEXT, text.encode("utf-8") + b"\0")
             self.say(f"Copied: {text}", 8)
         except (pygame.error, AttributeError, NotImplementedError):
             self.say(f"No clipboard here. {text}", 12)
