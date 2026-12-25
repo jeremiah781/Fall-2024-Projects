@@ -4,7 +4,7 @@ version = "1.0.0"
 readme = "README.md"
 description = "Hunt a GPS jammer with a drone: a Gymnasium environment and an interactive chart"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.26", "scipy>=1.11", "gymnasium>=1.0", "pygame>=2.5", "contourpy>=1.2", "pillow>=10"]
+dependencies = ["numpy>=1.26", "scipy>=1.11", "gymnasium>=1.0", "pygame>=2.5; python_version<'3.14'", "pygame-ce>=2.5; python_version>='3.14'", "contourpy>=1.2", "pillow>=10"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]

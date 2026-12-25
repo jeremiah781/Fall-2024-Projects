@@ -17,7 +17,7 @@ MISSION = {
     "velocity": ("world", 0.5, 4.0), "dynamic_obstacle_ratio": ("world", 0.0, 1.0),
     "use_energy": ("world", False, True), "use_time": ("world", False, True),
     "jammer_eirp_dbm": ("radio", -15.0, 25.0), "symbol_rate": ("radio", 500.0, 4000.0),
-    "carrier_freq": ("radio", 5e3, 45e3),
+    "carrier_freq": ("radio", 5e3, 45e3), "jammers": ("world", 1, 3), "jammer_speed": ("world", 0.0, 10.0),
 }
 
 
@@ -85,8 +85,8 @@ def restore_mission(sim: Simulation, chosen: dict) -> None:
         if isinstance(low, bool):
             if isinstance(value, bool):
                 setattr(getattr(sim.config, part), name, value)
-        elif is_number(value) and low <= value <= high:
-            setattr(getattr(sim.config, part), name, float(value))
+        elif is_number(value) and low <= value <= high and (isinstance(low, float) or value == int(value)):
+            setattr(getattr(sim.config, part), name, type(low)(value))
     if chosen.get("jammer_kind") in JAMMER_KINDS:
         sim.config.radio.jammer_kind = chosen["jammer_kind"]
     sky = chosen.get("weather")

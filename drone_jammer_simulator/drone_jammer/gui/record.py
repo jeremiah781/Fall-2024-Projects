@@ -28,7 +28,8 @@ class Entry:
 
     @property
     def found(self) -> bool:
-        return self.outcome == "captured" or (self.outcome == "reported" and 0 <= self.off_by <= CLOSE_ENOUGH)
+        """Every jammer was flown to, or reported closely enough: ``off_by`` is the worst report."""
+        return self.outcome == "captured" or (self.outcome == "reported" and self.off_by <= CLOSE_ENOUGH)
 
 
 class Record:
@@ -48,10 +49,12 @@ class Record:
     def add(self, flight: Flight, difficulty: str) -> Entry:
         """Remember a flight.  Raises OSError when it cannot be written."""
         sim = flight.sim
+        reported = [find.error for find in sim.finds if find.point is not None]
         name = f"{time.strftime('%Y%m%d-%H%M%S')}-{sim.number}{SUFFIX}"
         entry = Entry(time.strftime("%Y-%m-%d %H:%M"), sim.number or 0, difficulty, "hunt" if flight.hunt else "flight",
                       flight.pilot, flight.outcome, round(sim.time, 1), round(sim.distance_flown, 1),
-                      round(flight.score, 1), -1.0 if sim.guess is None else round(sim.guess_error, 1), name)
+                      round(flight.score, 1), round(max(reported), 1) if reported and not sim.active.any() else -1.0,
+                      name)
         self.entries.append(entry)
         flight.save(self.folder / name)
         fresh = not self.table.exists() or self.table.stat().st_size == 0
@@ -75,8 +78,24 @@ class Record:
     def group_of(hunt: bool, pilot: str) -> str:
         return "Hunts" if hunt else "Autopilot" if pilot == "Autopilot" else "By hand"
 
+    def flown(self, mission: int | None) -> bool:
+        """Has this map been on the screen before?"""
+        return any(e.mission == mission for e in self.entries)
+
+    def counted(self, group: str) -> list[Entry]:
+        """The entries that count towards a best score.
+
+        A hunt on a map that was flown before is practice: its answer had been shown.
+        """
+        if group != "Hunts":
+            return self.select(group)
+        first = {}
+        for entry in self.entries:
+            first.setdefault(entry.mission, entry)
+        return [entry for entry in self.select(group) if first[entry.mission] is entry]
+
     def best(self, group: str) -> float | None:
-        return max((e.score for e in self.select(group)), default=None)
+        return max((e.score for e in self.counted(group)), default=None)
 
     def path(self, entry: Entry) -> Path | None:
         """The recording that belongs to an entry, if it is still there."""

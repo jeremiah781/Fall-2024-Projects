@@ -170,13 +170,17 @@ class Recorder:
             unit = (np.clip(level, LOW_DB, HIGH_DB) - LOW_DB) / (HIGH_DB - LOW_DB)
             return plot.bottom - unit * plot.height
         zero = round(to_y(0))
-        pen.text(target, "Jamming at the drone, dB over GPS limit", (plot.x, plot.y - pen.height("tick") - pen.px(5)), "tick", theme.ink)
+        title = "Jamming at the drone, dB over GPS limit"
+        if pen.width(title, "tick") > plot.width + pen.px(24):     # a narrow strip
+            title = "Jamming, dB over GPS limit"
+        pen.text(target, title, (plot.x, plot.y - pen.height("tick") - pen.px(5)), "tick", theme.ink)
         for level in (-20, 0, 20, 40):
             y = round(to_y(level))
             pygame.draw.line(target, theme.jam if level == 0 else theme.rule, (plot.x, y), (plot.right, y))
             pen.text(target, f"{level:+d}" if level else "0", (plot.x - pen.px(8), y), "tick",
                      theme.jam if level == 0 else theme.quiet, "midright")
-        step = next((s for s in (5, 10, 20, 30, 60, 120, 300, 600) if span / s <= 7), 60 * math.ceil(span / 420))
+        fit = max(2, min(7, plot.width // (pen.width("0:00", "tick") + pen.px(10))))        # labels that find room
+        step = next((s for s in (5, 10, 20, 30, 60, 120, 300, 600) if span / s <= fit), 60 * math.ceil(span / (60 * fit)))
         for seconds in range(0, int(span) + 1, step):
             x = to_x(seconds)
             pygame.draw.line(target, theme.quiet, (x, plot.bottom), (x, plot.bottom + pen.px(4)))
@@ -185,8 +189,9 @@ class Recorder:
         if rival is not None and len(rival.readings) > 1:
             stride = max(1, len(rival.readings) // max(1, plot.width))
             path = np.column_stack([rival.times[::stride] / span * plot.width + plot.x, to_y(rival.levels[::stride])])
-            pygame.draw.lines(target, theme.ink, False, path.tolist(), max(3, pen.px(4)))
-            pygame.draw.lines(target, theme.paper, False, path.tolist(), max(1, pen.px(2)))
+            inner = max(1, pen.px(2))       # a double line at any size: two more pixels of ink around the paper
+            pygame.draw.lines(target, theme.ink, False, path.tolist(), inner + 2)
+            pygame.draw.lines(target, theme.paper, False, path.tolist(), inner)
 
         # Never more than two points per pixel column.
         stride = max(1, len(self.readings) // max(1, 2 * plot.width))

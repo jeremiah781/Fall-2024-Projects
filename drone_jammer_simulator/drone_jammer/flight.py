@@ -8,22 +8,22 @@ from __future__ import annotations
 import json
 import math
 import time
-import zipfile
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 import numpy as np
 
-from .config import WEATHER_PARAMS, WEATHER_STATES, Config, RadioConfig, Rewards, WorldConfig
+from .config import JAMMER_KINDS, WEATHER_PARAMS, WEATHER_STATES, Config, RadioConfig, Rewards, WorldConfig
 from .field import GRID_NODES
 from .navigation import DEGRADED, LOCKED, LOST
-from .simulation import CAPTURED, CLOSE_ENOUGH, FLYING, NO_ENERGY, NO_TIME, REPORTED, Reading, Simulation
+from .radio import jam_to_signal_limit
+from .simulation import CAPTURED, CLOSE_ENOUGH, FLYING, NO_ENERGY, NO_TIME, REPORTED, Find, Reading, Simulation
 
 SUFFIX = ".flight"
-VERSION = 1
+VERSION = 2                     # 2 added several jammers that may move
 GPS_STATES = (LOCKED, DEGRADED, LOST)
 ENDINGS = (FLYING, CAPTURED, NO_ENERGY, NO_TIME, REPORTED)
-EVENTS = ("", "collision", *ENDINGS[1:])
+EVENTS = ("", "collision", *ENDINGS[1:], "found")
 NUMBERS = ("time", "distance", "jammer_dbm", "cn0", "bearing", "bearing_spread", "energy", "hour")
 PAIRS = ("position", "estimate", "velocity", "wind")
 
@@ -51,7 +51,8 @@ class Flight:
 
     @property
     def found(self) -> bool:
-        return self.sim.status == CAPTURED or (self.sim.status == REPORTED and self.sim.guess_error <= CLOSE_ENOUGH)
+        """Every jammer was flown to, or reported closely enough."""
+        return not self.sim.active.any() and all(f.error <= CLOSE_ENOUGH for f in self.sim.finds)
 
     @property
     def score(self) -> float:
@@ -65,7 +66,9 @@ class Flight:
 
     def same_map(self, sim: Simulation) -> bool:
         return (math.isclose(self.sim.config.world.size, sim.config.world.size)
-                and np.allclose(self.sim.jammer, sim.jammer, atol=0.01)
+                and self.sim.jammers.shape == sim.jammers.shape
+                and (self.sim.config.world.jammer_speed > 0) == (sim.config.world.jammer_speed > 0)
+                and (sim.config.world.jammer_speed > 0 or np.allclose(self.sim.jammers, sim.jammers, atol=0.01))
                 and np.allclose(self.sim.field.shadow[::16, ::16], sim.field.shadow[::16, ::16], atol=0.01))
 
     # -- file ---------------------------------------------------------------------
@@ -77,11 +80,15 @@ class Flight:
             "version": VERSION, "saved": time.strftime("%Y-%m-%d %H:%M"), "pilot": self.pilot, "hunt": self.hunt,
             "cut_short": self.cut_short, "number": sim.number, "frame_seed": sim.frame_seed, "status": sim.status,
             "distance_flown": sim.distance_flown, "collisions": sim.collisions, "start_distance": sim.start_distance,
-            "guess": None if sim.guess is None else sim.guess.tolist(), "config": asdict(sim.config)}
+            "found_on_the_way": sim._found_on_the_way,
+            "finds": [[f.index, f.time, f.error, None if f.point is None else f.point.tolist(), f.closest]
+                      for f in sim.finds],
+            "config": asdict(sim.config)}
         arrays = {name: np.array([getattr(r, name) for r in readings]) for name in (*NUMBERS, *PAIRS)}
         arrays.update(
-            about=np.array(json.dumps(about)), jammer=sim.jammer, shadow=sim.field.shadow.astype(np.float32),
+            about=np.array(json.dumps(about)), shadow=sim.field.shadow.astype(np.float32),
             index=np.array([r.index for r in readings]),
+            jammers=np.array([r.jammers for r in readings]), active=np.array([r.active for r in readings]),
             obstacles=np.array([r.obstacles for r in readings], dtype=np.float32),
             obstacle_velocity=np.array([r.obstacle_velocity for r in readings], dtype=np.float32),
             gps=np.array([GPS_STATES.index(r.gps) for r in readings], dtype=np.uint8),
@@ -101,12 +108,14 @@ class Flight:
             about = json.loads(str(data["about"]))
             if about["version"] > VERSION:
                 raise FlightError(f"{Path(path).name} was saved by a newer version of this program.")
+            if about["version"] == 1:
+                _bring_up_to_date(data, about)
             return cls._rebuild(data, about)
         except FlightError:
             raise
         except OSError as problem:
             raise FlightError(f"{Path(path).name} could not be read: {problem.strerror or problem}") from problem
-        except (KeyError, ValueError, TypeError, IndexError, AttributeError, zipfile.BadZipFile, EOFError) as problem:
+        except Exception as problem:        # whatever a damaged file trips over, it is the file's fault
             raise FlightError(f"{Path(path).name} is not a flight, or it is damaged.") from problem
 
     @classmethod
@@ -114,30 +123,49 @@ class Flight:
         count = len(data["time"])
         shapes = {**{name: (count,) for name in (*NUMBERS, "index", "gps", "event", "state")},
                   **{name: (count, 2) for name in PAIRS}, "weather": (count, len(WEATHER_PARAMS)),
-                  "shadow": (GRID_NODES, GRID_NODES), "jammer": (2,)}
+                  "shadow": (GRID_NODES, GRID_NODES)}
         boxes = data["obstacles"].shape[1:2]
         shapes.update(obstacles=(count, *boxes, 4), obstacle_velocity=(count, *boxes, 2))
-        if not count or any(data[name].shape != shape for name, shape in shapes.items()):
+        jammers = data["jammers"].shape[1:2]
+        shapes.update(jammers=(count, *jammers, 2), active=(count, *jammers))
+        if not count or jammers[0] < 1 or any(data[name].shape != shape for name, shape in shapes.items()):
             raise FlightError("The flight is damaged: its parts do not fit together.")
         if not all(np.isfinite(data[name]).all() for name in shapes):
             raise FlightError("The flight is damaged: it contains impossible numbers.")
         if about["status"] not in ENDINGS or about["pilot"] not in ("You", "Autopilot", "Agent"):
             raise FlightError("The flight is damaged: it does not say how it ended.")
+        number, seed = about["number"], about["frame_seed"]
+        whole = [seed, about["collisions"], *([] if number is None else [number])]
+        if not all(isinstance(v, int) and 0 <= v < 2 ** 62 for v in whole):
+            raise FlightError("The flight is damaged: its numbers are impossible.")
+        if jammers[0] > 3 or data["obstacles"].shape[1] > 200 or count > 2_000_000:
+            raise FlightError("The flight is damaged: there is too much in it.")
         config = Config(*(_section(kind, about["config"][name])
                           for name, kind in (("world", WorldConfig), ("radio", RadioConfig), ("rewards", Rewards))))
         readings = [Reading(
             index=int(data["index"][i]), gps=GPS_STATES[data["gps"][i]], event=EVENTS[data["event"][i]],
             weather_state=WEATHER_STATES[data["state"][i]],
             weather=dict(zip(WEATHER_PARAMS, data["weather"][i].tolist())),
+            jammers=data["jammers"][i].astype(float), active=data["active"][i].astype(bool),
             obstacles=data["obstacles"][i].astype(float), obstacle_velocity=data["obstacle_velocity"][i].astype(float),
             **{name: float(data[name][i]) for name in NUMBERS}, **{name: data[name][i] for name in PAIRS},
         ) for i in range(count)]
 
+        if not math.isfinite(jam_to_signal_limit(config.radio)):
+            raise FlightError("The flight is damaged: its radio settings make no sense.")
         sim, last = Simulation(config, seed=0), readings[-1]
         sim.number = None if about["number"] is None else int(about["number"])
         sim.frame_seed = int(about["frame_seed"])
-        sim.jammer = data["jammer"].astype(float)
-        sim.field.jammer, sim.field.shadow = sim.jammer.copy(), data["shadow"].astype(float)
+        sim.field.jammers, sim.field.active = last.jammers.copy(), last.active.copy()
+        sim.field.shadow = data["shadow"].astype(float)
+        sim.finds = [Find(int(k), float(when), float(error), None if point is None else np.array(point, float).reshape(2),
+                          float(closest)) for k, when, error, point, closest in about["finds"]]
+        sim._found_on_the_way = float(about["found_on_the_way"])
+        figures = [sim._found_on_the_way, float(about["distance_flown"]), float(about["start_distance"]),
+                   *(v for f in sim.finds for v in (f.time, f.error, f.closest, *([] if f.point is None else f.point)))]
+        if (not all(math.isfinite(v) for v in figures) or len(sim.finds) > jammers[0]
+                or any(not 0 <= f.index < jammers[0] or f.error < 0 for f in sim.finds)):
+            raise FlightError("The flight is damaged: its results are impossible.")
         sim.position, sim.velocity = last.position.copy(), last.velocity.copy()
         sim.obstacles, sim.obstacle_velocity = last.obstacles.copy(), last.obstacle_velocity.copy()
         sim.navigator.estimate, sim.navigator.status = last.estimate.copy(), last.gps
@@ -149,17 +177,52 @@ class Flight:
         sim.weather.state, sim.weather.hour, sim.weather.automatic = last.weather_state, last.hour, False
         sim.distance_flown, sim.collisions = float(about["distance_flown"]), int(about["collisions"])
         sim.start_distance, sim.status = float(about["start_distance"]), about["status"]
-        sim.guess = None if about["guess"] is None else np.array(about["guess"], dtype=float).reshape(2)
         return cls(sim, readings, about["pilot"], bool(about["hunt"]), bool(about["cut_short"]))
 
 
+def _bring_up_to_date(data: dict, about: dict) -> None:
+    """Version 1 knew one jammer, which stood still."""
+    count, place = len(data["time"]), data.pop("jammer").astype(float).reshape(2)
+    guess, over = about.pop("guess"), about["status"] in (CAPTURED, REPORTED)
+    data["jammers"] = np.tile(place, (count, 1, 1))
+    data["active"] = np.ones((count, 1), dtype=bool)
+    about["found_on_the_way"], about["finds"] = 0.0, []
+    if over:
+        data["active"][-1] = False
+        error = 0.0 if guess is None else float(np.linalg.norm(np.array(guess, dtype=float) - place))
+        about["finds"].append([0, float(data["time"][-1]), error, guess, float(data["distance"].min())])
+
+
+# Settings that may be zero or negative, and the whole numbers: the range each may have.
+# Every other number has to lie within a hundredth and a hundred times its usual value.
+LIMITS = {"bits_per_coordinate": (1, 64), "min_obstacles": (0, 200), "max_obstacles": (0, 200), "jammers": (1, 3),
+          "response_time": (0, 30), "dynamic_obstacle_ratio": (0, 1), "jammer_speed": (0, 100),
+          "shadow_std": (0, 400), "wall_loss_db": (0, 1400)}
+
+
 def _section(kind, stored: dict):
-    """One part of the settings.  Unknown names are skipped, missing ones keep their default."""
+    """One part of the settings.  Unknown names are skipped, missing ones keep their default.
+
+    A file from somebody else may hold anything, so every value has to be of the right
+    kind and of a size the program can work with.
+    """
     section = kind()
     for field in fields(kind):
-        if field.name in stored:
-            default, value = getattr(section, field.name), stored[field.name]
-            if isinstance(default, str) != isinstance(value, str):
-                raise FlightError("The flight is damaged: a setting has the wrong type.")
-            setattr(section, field.name, type(default)(value))
+        if field.name not in stored:
+            continue
+        default, value = getattr(section, field.name), stored[field.name]
+        if isinstance(default, (bool, str)):
+            fits = type(value) is type(default) and (isinstance(default, bool) or value in JAMMER_KINDS)
+        else:
+            if field.name in LIMITS:
+                low, high = LIMITS[field.name]
+            elif kind is Rewards or field.name.endswith(("_dbm", "_dbm_hz", "_threshold")):
+                low, high = -1e6, 1e6
+            else:
+                low, high = default / 100, default * 100
+            fits = (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+                    and low <= value <= high and (isinstance(default, float) or value == int(value)))
+        if not fits:
+            raise FlightError(f"The flight is damaged: its setting {field.name} makes no sense.")
+        setattr(section, field.name, type(default)(value))
     return section

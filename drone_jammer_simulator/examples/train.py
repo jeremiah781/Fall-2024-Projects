@@ -72,7 +72,8 @@ class Policy:
             self.weights[k] += rate * mean / (np.sqrt(square) + 1e-8)
 
     def save(self, path: Path) -> None:
-        np.savez(path, *self.weights)
+        with open(path, "wb") as file:      # an open file, or NumPy would add ".npz" to the name
+            np.savez(file, *self.weights)
 
     @classmethod
     def load(cls, path: Path) -> Policy:
@@ -111,9 +112,10 @@ def train(rounds: int, missions: int = 10, foresight: float = 0.9, seed: int = 0
             x, actions, rewards, info = fly(env, int(rng.integers(2 ** 31)), explore)
             closer += env.sim.start_distance - info["distance"]
             seconds += info["time"]
+            # In six seconds the agent never reaches the jammer: all it learns from is getting closer.
             value, returns = 0.0, np.empty(len(rewards))
             for i in range(len(rewards) - 1, -1, -1):
-                value = returns[i] = min(rewards[i], 5.0) + foresight * value       # the prize is not worth 100 steps
+                value = returns[i] = rewards[i] + foresight * value
             batch.append((x, actions, returns))
         x, actions, returns = (np.concatenate(part) for part in zip(*batch))
         policy.learn(x, actions, (returns - returns.mean()) / (returns.std() + 1e-6))
@@ -156,11 +158,14 @@ def main() -> None:
     parser.add_argument("--no-window", action="store_true", help="stop after training")
     parser.add_argument("--agent", type=Path, default=HERE / "agent.npz", help="where the agent is kept")
     options = parser.parse_args()
+    if options.mission is not None and not 0 <= options.mission <= 999_999_999:
+        parser.error("--mission must be from 0 to 999999999")
     if options.watch or options.mission is not None:
         if not options.agent.exists():
             parser.error(f"{options.agent} does not exist yet. Train an agent first: python examples/train.py")
         policy = Policy.load(options.agent)
     else:
+        options.agent.parent.mkdir(parents=True, exist_ok=True)    # before the minute of training, not after
         policy = train(options.rounds)
         policy.save(options.agent)
         rng = np.random.default_rng(1)
@@ -173,7 +178,7 @@ def main() -> None:
         info = fly(env, options.mission, policy.best)[3]
         path = env.save_flight(options.agent.with_name(f"agent-{options.mission}"))
         print(f"Mission {options.mission}: {info['mission']['outcome']} after {info['time']:.0f} s. Fly against it with\n"
-              f"    python -m drone_jammer --mission {options.mission} --compare {path}")
+              f'    python -m drone_jammer --mission {options.mission} --compare "{path}"')
     elif not options.no_window:
         watch(policy)
 

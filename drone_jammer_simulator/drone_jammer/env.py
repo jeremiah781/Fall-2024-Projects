@@ -39,12 +39,16 @@ class DroneJammerEnv(gym.Env):
     100 m).  With ``reveal_state=False`` the drone position is the drone's own
     estimate and the jammer position is zero, so the agent has to use the radio.
 
-    **Episode end** ``terminated`` when the jammer is reached or the battery is
+    ``spectrogram=False`` leaves the radio picture out: 16 numbers remain, and a step
+    takes less than half the time.  With several jammers, the one in the observation
+    is the closest that is still sending.
+
+    **Episode end** ``terminated`` when every jammer is reached or the battery is
     empty, ``truncated`` when the mission clock runs out (300 s, 3000 steps) or
     after ``max_episode_steps``, if you set it.
 
     **Arguments that overlap** ``config`` is copied, never changed.  ``space_size``,
-    ``velocity``, ``gps_freq`` and ``jammer_kind`` override it when given, and
+    ``velocity``, ``gps_freq``, ``jammer_kind``, ``jammers`` and ``jammer_speed`` override it when given, and
     ``velocity`` also overrides the speed of a ``preset``.  A field larger than a
     kilometre gets a proportionally larger battery and time allowance.
     """
@@ -56,7 +60,8 @@ class DroneJammerEnv(gym.Env):
                  fullscreen: bool = False, compact_mode: bool = False, theme: str | None = None,
                  seed: int | None = None, use_logging: bool = False, frame_stack: int = 1,
                  max_episode_steps: int | None = None, reveal_state: bool = True,
-                 jammer_kind: str | None = None, preset: str | None = None,
+                 jammer_kind: str | None = None, jammers: int | None = None,
+                 jammer_speed: float | None = None, spectrogram: bool = True, preset: str | None = None,
                  log_path: str = "training_log.csv", config: Config | None = None):
         if render_mode not in (None, *self.metadata["render_modes"]):
             raise ValueError(f"render_mode must be None, 'human' or 'rgb_array', not {render_mode!r}")
@@ -66,6 +71,10 @@ class DroneJammerEnv(gym.Env):
             raise ValueError(f"jammer_kind must be one of {JAMMER_KINDS}, not {jammer_kind!r}")
         if space_size is not None and space_size < 100:
             raise ValueError(f"space_size must be at least 100 m, not {space_size:g}")
+        if jammers is not None and not 1 <= jammers <= 3:
+            raise ValueError(f"jammers must be 1, 2 or 3, not {jammers}")
+        if jammer_speed is not None and not 0 <= jammer_speed <= 10:
+            raise ValueError(f"jammer_speed must be from 0 to 10 m/s, not {jammer_speed:g}")
         if velocity is not None and velocity <= 0:
             raise ValueError(f"velocity must be more than 0 m per step, not {velocity:g}")
         if frame_stack < 1 or (max_episode_steps is not None and max_episode_steps < 1):
@@ -82,6 +91,11 @@ class DroneJammerEnv(gym.Env):
             config.radio.gps_freq = float(gps_freq)
         if jammer_kind is not None:
             config.radio.jammer_kind = jammer_kind
+        if jammers is not None:
+            config.world.jammers = int(jammers)
+        if jammer_speed is not None:
+            config.world.jammer_speed = float(jammer_speed)
+        self.spectrogram = spectrogram
         self.render_mode = render_mode
         self.reveal_state = reveal_state
         self.max_episode_steps = max_episode_steps
@@ -96,7 +110,7 @@ class DroneJammerEnv(gym.Env):
             config.world.velocity = float(velocity)
         bins = int(np.count_nonzero(np.fft.rfftfreq(OBS_WINDOW, 1 / config.radio.sample_rate) <= OBS_MAX_HZ))
         self.spectrogram_shape = (bins, OBS_FRAMES)
-        cells = bins * OBS_FRAMES
+        cells = bins * OBS_FRAMES if spectrogram else 0
         low = np.concatenate([np.full(cells, -4.0), np.zeros(4), -np.ones(2), np.zeros(10)])
         high = np.concatenate([np.full(cells, 4.0), np.ones(16)])
         self.action_space = spaces.Discrete(len(HEADINGS))
@@ -218,12 +232,12 @@ class DroneJammerEnv(gym.Env):
         sim, size = self.sim, self.config.world.size
         reading = sim.reading()
         self._readings.append(reading)
-        frame = sim.telemetry(reading)
-        spectrogram = observation_spectrogram(sim.link, frame.signal)
+        frame = sim.telemetry(reading) if self.spectrogram else None
+        radio_part = observation_spectrogram(sim.link, frame.signal).ravel() if frame else []
         drone = sim.position if self.reveal_state else reading.estimate
         jammer = sim.jammer if self.reveal_state else np.zeros(2)
         vector = np.concatenate([
-            spectrogram.ravel(), np.clip(drone / size, 0, 1), np.clip(jammer / size, 0, 1),
+            radio_part, np.clip(drone / size, 0, 1), np.clip(jammer / size, 0, 1),
             np.clip(sim.velocity / max(self.config.world.speed, 1e-9), -1, 1),
             [sim.energy / 100, self._time_left()], sim.free_space(HEADINGS, LOOK_AHEAD) / LOOK_AHEAD,
         ]).astype(np.float32)
@@ -237,8 +251,9 @@ class DroneJammerEnv(gym.Env):
         info = {
             "distance": sim.distance, "snr": radio.telemetry_rx_dbm - unwanted, "cn0": sim.cn0,
             "jam_to_signal": reading.jam_to_signal(radio.gps_rx_dbm), "gps": sim.navigator.status,
-            "fix_error": reading.fix_error, "bit_errors": frame.bit_errors, "energy": sim.energy,
-            "time": sim.time, "drone_pos": sim.position.copy(), "jammer_pos": sim.jammer.copy(), "event": sim.event, "intrinsic_reward": 0.0}
+            "fix_error": reading.fix_error, "bit_errors": frame.bit_errors if frame else None, "energy": sim.energy,
+            "time": sim.time, "drone_pos": sim.position.copy(), "jammer_pos": sim.jammer.copy(),
+            "jammers_left": int(sim.active.sum()), "event": sim.event, "intrinsic_reward": 0.0}
         return np.concatenate(self._frames), info
 
     def _time_left(self) -> float:

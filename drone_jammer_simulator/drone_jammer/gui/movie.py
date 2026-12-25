@@ -60,7 +60,7 @@ def _palette(app, first, image):
     both.paste(image.frombytes("RGB", SIZE, pygame.image.tobytes(app.window, "RGB")), (0, SIZE[1]))
     theme = app.theme
     exact = [theme.paper, theme.ink, theme.quiet, theme.rule, theme.nav, theme.jam, theme.building, theme.building_side,
-             theme.contour, *theme.land]
+             theme.contour, *theme.land, mix(theme.paper, theme.jam, 0.28)]         # the last is the trace over the limit
     # Smooth edges need the steps between a line and what it lies on.
     exact += [mix(line, ground, part) for line in (theme.nav, theme.jam, theme.ink) for ground in (theme.paper, theme.land[2])
               for part in (0.3, 0.6)]

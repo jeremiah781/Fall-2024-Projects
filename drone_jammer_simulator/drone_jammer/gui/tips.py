@@ -8,7 +8,7 @@ import pygame
 from .draw import stroke
 
 TIPS = (        # what each is about, and the words
-    ("limit", "Green ground has GPS. Past the magenta line the jammer drowns it out, and the drone has to guess where it is."),
+    ("limit", "Past the magenta line the jammer drowns out GPS, and the drone has to guess where it is."),
     ("drone", "This is you. Click anywhere on the map and the drone flies there. The arrow keys work too."),
     ("lobe", "The magenta lobe points to where the antenna hears the jammer. Thin means sure, fat means unsure."),
     ("", "In a hunt the jammer is hidden. Take bearings, mark where you think it is, report it and get a score."),
@@ -16,27 +16,33 @@ TIPS = (        # what each is about, and the words
 
 
 class Tips:
-    def __init__(self, show: bool):
-        self.at = 0 if show else None
+    """``seen`` is remembered between sessions: the notes come by themselves only once."""
+
+    def __init__(self, live: bool, seen: bool):
+        self.seen = seen or not live
+        self.at = None if self.seen else 0
         self._card = pygame.Rect(0, 0, 0, 0)
 
     @property
     def active(self) -> bool:
         return self.at is not None
 
+    def shown(self, app) -> bool:
+        """Is a note on the chart right now?  They wait while the view cannot show them."""
+        return self.active and not (app.watching or app.chart.oblique or app.compact)
+
     def start(self) -> None:
         self.at = 0
 
     def finish(self) -> None:
-        self.at = None
+        if self.active:
+            self.at, self.seen = None, True
 
-    def covers(self, at) -> bool:
-        return self.active and at is not None and self._card.collidepoint(at)
+    def covers(self, app, at) -> bool:
+        return self.shown(app) and at is not None and self._card.collidepoint(at)
 
     def draw(self, target, app, reading) -> None:
-        if not self.active:
-            return
-        if app.watching or app.chart.oblique:       # they point at the user's own map
+        if not self.shown(app):
             return
         pen, ui, theme, chart = app.pen, app.ui, app.theme, app.chart
         about, words = TIPS[self.at]
@@ -65,13 +71,17 @@ class Tips:
         pen.text(target, f"{self.at + 1} of {len(TIPS)}", (card.x + pen.px(16), y + pen.px(15)), "note", theme.quiet, "midleft")
         right = pygame.Rect(card.right - pen.px(136), y, pen.px(120), pen.px(30))
         left = pygame.Rect(right.x - pen.px(114), y, pen.px(106), pen.px(30))
-        if ui.button(target, "tip skip", left, "Just watch" if last else "Skip"):
+        hunting = app.session.hunt          # then the last note has nothing to offer but to go on
+        if not (last and hunting) and ui.button(target, "tip skip", left, "Just watch" if last else "Skip"):
             self.finish()
-        elif ui.button(target, "tip next", right, "Start a hunt" if last else "Next", chosen=True):
-            if last:
-                app.set_hunt(True)
-            else:
+        elif ui.button(target, "tip next", right, ("Go on hunting" if hunting else "Start a hunt") if last else "Next",
+                       chosen=True):
+            if not last:
                 self.at += 1
+            elif hunting:
+                self.finish()
+            else:
+                app.set_hunt(True)
 
     @staticmethod
     def _point(app, about: str, reading):
@@ -81,8 +91,9 @@ class Tips:
             return drone
         if about == "lobe":
             return [drone[0] + app.pen.px(46) * math.cos(reading.bearing), drone[1] - app.pen.px(46) * math.sin(reading.bearing)]
-        if about == "limit":
-            shown = [chart.to_screen(p).tolist() for line in chart.limit_lines() for p in line[::6]]
+        if about == "limit":        # only where the line is on the chart: in a hunt most of it is not
+            known = [p for line in chart.limit_lines() for p in line[::6] if chart.is_surveyed(p)]
+            shown = [chart.to_screen(p).tolist() for p in known]
             shown = [p for p in shown if rect.collidepoint(p) and math.dist(p, drone) > app.pen.px(120)]
             return min(shown, key=lambda p: math.dist(p, rect.center), default=None)
         return None

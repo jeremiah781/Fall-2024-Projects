@@ -135,7 +135,7 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 
 | # | |
 | --- | --- |
-| 84 | **Hunt mode.** The jammer is hidden and the chart fills in as you fly. Bearing lines, a mark and a score make it a game. |
+| 84 | **Hunt mode.** The jammer is hidden and the chart fills in as you fly. Bearing lines, a mark and a score make it a game: the points are for finding it from a distance. |
 | 85 | **Click to fly.** The drone goes there around the obstacles; Shift-click adds to the route. |
 | 86 | **Mission numbers.** Shown in the window, typed to fly one, and the same as the seed of an episode. `Z` starts the same mission again. |
 | 87 | **The window remembers** its size, tab, text size, sound, game and every setting of the mission. |
@@ -145,7 +145,7 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 | 91 | **Sound.** A beep quickens and climbs with the jamming; losing and regaining GPS have their own. `V` mutes it. |
 | 92 | **Gamepad**, with any heading and any speed. |
 | 93 | **An example that learns**, in 45 seconds and with NumPy alone. |
-| 94 | **Flight files and GIFs.** Files that cannot carry code; GIFs of about a megabyte. |
+| 94 | **Flight files and GIFs.** Files that cannot carry code; GIFs of one to five megabytes. |
 | 95 | **Two flights on one map**, you against yourself, the autopilot or an agent, with the figures side by side. |
 
 ## Left out on purpose

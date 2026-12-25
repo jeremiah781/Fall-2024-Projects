@@ -28,6 +28,8 @@ class WorldConfig:
     min_obstacles: int = 3
     max_obstacles: int = 10
     dynamic_obstacle_ratio: float = 0.3
+    jammers: int = 1                    # how many there are to find
+    jammer_speed: float = 0.0           # m/s, 0 for jammers that stay where they are
 
     @property
     def speed(self) -> float:

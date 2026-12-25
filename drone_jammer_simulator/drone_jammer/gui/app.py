@@ -32,6 +32,7 @@ from .sound import Sounds
 from .theme import THEMES, get_theme
 from .tips import Tips
 from .ui import Ui
+from .units import say_distance
 
 FULL_SIZE, COMPACT_SIZE = (1600, 1000), (900, 1060)
 STACKED_SIZE = (960, 1720)  # for windows taller than wide
@@ -59,6 +60,7 @@ class Session:
     bearings: list = field(default_factory=list)    # (from where, angle) of every line drawn
     by_hand: float = 0.0                            # s flown by keys, clicks or gamepad
     by_autopilot: float = 0.0
+    preset: str = "Custom"                          # the difficulty the mission began with
     kept: bool = False                              # its result is in the record
     cut_short: bool = False                         # an environment stopped it before it was over
     surveyed: np.ndarray | None = None              # of the chart, while another session is shown
@@ -121,7 +123,7 @@ class App:
         self.chart.unit = chosen.get("unit", "m")
         self.chart.animate = chosen.get("animate", True) and not bare
         self.chart.grid_step = chosen.get("grid_step", 0.0)
-        self.tips = Tips(live and not compact and not chosen.get("tips_seen", False))
+        self.tips = Tips(live, chosen.get("tips_seen", False))
 
         self.tab, self.paused, self.speed = chosen.get("tab", "Receiver"), False, 1.0
         self.cursor = None
@@ -188,7 +190,7 @@ class App:
             self.edges = self.top_rect.left, self.top_rect.right
         elif stacked:               # the column goes under the map
             tall = px(790)
-            side = max(min(room - tall, width - left - right), px(120))
+            side = max(min(max(room - tall, round(0.45 * room)), width - left - right), px(120))
             self.chart.rect = pygame.Rect(left + (width - left - right - side) // 2, top, side, side)
             wide = min(width - 2 * right, px(900))
             y = top + side + below + px(12)
@@ -231,27 +233,40 @@ class App:
         self.sim.start(self.sim.next_number() if number is None else number)
         self._begin_mission()
 
+    def fly_mission(self, number: int, hunt: bool | None = None) -> None:
+        """Start mission ``number`` as the hunt or the free flight it was, if that is known."""
+        self.close_flight()
+        if hunt is not None and hunt != self.session.hunt:
+            self.session.hunt, self.autopilot = hunt, not hunt
+        self.new_mission(number)
+
     def fly_again(self) -> None:
-        """The same mission from the start."""
-        if self.watching and self.sim.number is not None:
-            number, flight = self.sim.number, self.session.flight
-            self.new_mission(number)
-            if flight.same_map(self.sim):
-                self.compare(flight)
-        else:
-            self.new_mission(self.sim.number)
+        """The same mission from the start; a saved flight being watched stays beside it."""
+        flight = self.session.flight
+        if self.sim.number is None:
+            self.say("This flight has no mission number, so it cannot be flown again.", 6)
+            return
+        self.fly_mission(self.sim.number, flight.hunt if flight else None)
+        if flight and flight.same_map(self.sim):
+            self.compare(flight)
         self.say(f"Mission {self.sim.number}, from the start.")
+
+    def set_jammers(self, count: int) -> None:
+        """So many jammers, from the start of this same mission."""
+        self.close_flight()
+        self.sim.config.world.jammers = count
+        self.new_mission(self.sim.number)
+        self.say("One jammer to find." if count == 1 else f"{count} jammers to find, one after the other.", 5)
 
     def _begin_mission(self) -> None:
         session = self.session
         self._mission = self.sim.field      # a new one is made for every mission
         session.kept, session.mark, session.route, session.bearings = False, None, [], []
         session.by_hand = session.by_autopilot = 0.0
+        session.preset = self.sim.preset
         self._owed, self._step, self._course = 0.0, 0, None
         self.recorder.clear()
         self._show(session)
-        if self.rival_flight and not self.rival_flight.same_map(self.sim):
-            self.rival = self.rival_flight = None
         if self.sounds:
             self.sounds.begin()
         self._record()
@@ -266,6 +281,8 @@ class App:
             self.chart.surveyed, session.surveyed = session.surveyed, None
         self._frame_key = None
         self._eased.clear()
+        if self.rival_flight and not self.rival_flight.same_map(session.sim):
+            self.rival = self.rival_flight = None       # it was flown on another map
 
     def _record(self) -> None:
         reading = self.sim.last_reading if self.external and self.sim.last_reading else self.sim.reading()
@@ -276,8 +293,10 @@ class App:
         """Start hunting, or stop.  Either way a new mission begins: this map has been seen."""
         self.close_flight()
         self.session.hunt, self.autopilot = on, not on
-        self.tips.finish()
+        self._dismiss_tips()
         self.new_mission()
+        if on and self.rival:
+            self.stop_comparing()
         self.say("Find the jammer. The magenta lobe points at it." if on else "The jammer is on the chart again.", 6)
 
     def fly_to(self, point, then: bool = False) -> None:
@@ -294,6 +313,12 @@ class App:
         self._course = self.sim.heading_to(self.session.route[0])
         if first:
             self.say("You are flying. P hands back to the autopilot.")
+
+    def needs_the_map(self) -> bool:
+        """Flying to a point and marking one need the map; say so in the block view."""
+        if self.chart.oblique and self.flying:
+            self.say("Press I for the map to fly there or to mark.")
+        return self.chart.oblique
 
     def place_mark(self, point) -> None:
         if not self.session.hunt:
@@ -315,7 +340,17 @@ class App:
                 return
             self.sim.report(self.session.mark)
             self._record()
+            self._after_find()
             self._finish_mission()
+
+    def _after_find(self) -> None:
+        """One jammer is dealt with.  If more are left, the marks made for it are cleared away."""
+        left, find = int(self.sim.active.sum()), self.sim.finds[-1]
+        if self.sim.status != FLYING or not left:
+            return
+        self.session.mark, self.session.bearings = None, []
+        how = "Found one." if find.point is None else f"Reported, {say_distance(find.error, self.chart.unit)} off."
+        self.say(f"{how} {left} more to find." if left > 1 else f"{how} One more to find.", 6)
 
     def _finish_mission(self) -> None:
         """Keep the result of the user's own flight."""
@@ -325,14 +360,15 @@ class App:
         session.kept = True
         flight = Flight.of(sim, session.recorder.readings,
                            "Autopilot" if session.by_autopilot > session.by_hand else "You", session.hunt)
-        if self.record:
-            self.previous_best = self.record.best(Record.group_of(flight.hunt, flight.pilot))
+        if self.record:     # a map flown before is practice: it sets no best
+            repeat = self.record.flown(sim.number)
+            self.previous_best = None if repeat else self.record.best(Record.group_of(flight.hunt, flight.pilot))
         if self.sounds:
             self.sounds.ended(flight.found)
         if self.offscreen:
             return
         try:
-            self.record.add(flight, sim.preset)
+            self.record.add(flight, sim.preset if sim.preset == session.preset else "Custom")
             if self.log_path:
                 from ..env import write_log
                 write_log(self.log_path, len(self.record.entries), sim.score(),
@@ -359,11 +395,9 @@ class App:
         recorder = Recorder(flight.sim)
         for reading in flight.readings:
             recorder.add(reading)
-        self.tips.finish()
-        self._show(Session(flight.sim, recorder, flight.hunt, False, mark=flight.sim.guess, kept=True,
-                           cut_short=flight.cut_short, flight=flight))
-        if self.rival_flight and not self.rival_flight.same_map(flight.sim):
-            self.rival = self.rival_flight = None
+        self._show(Session(flight.sim, recorder, flight.hunt, False, kept=True, cut_short=flight.cut_short, flight=flight))
+        for reading in [*flight.readings[::5], flight.readings[-1]]:        # the ground it flew over is known
+            self.chart.note_position(reading)
         recorder.toggle_play()
 
     def close_flight(self) -> None:
@@ -373,7 +407,10 @@ class App:
 
     def compare(self, flight: Flight) -> None:
         if not flight.same_map(self.sim):
-            other = f"mission {flight.sim.number}" if flight.sim.number is not None else "another map"
+            if flight.sim.number == self.sim.number and flight.sim.number is not None:
+                other = "this mission with other settings"
+            else:
+                other = f"mission {flight.sim.number}" if flight.sim.number is not None else "another map"
             self.say(f"That flight was on {other}, so there is nothing to compare here.", 6)
             return
         self.rival_flight, self.rival = flight, Recorder(flight.sim)
@@ -404,7 +441,7 @@ class App:
         except OSError as problem:
             self.say(f"The flight was not saved: {problem.strerror}", 8)
             return None
-        self.say(f"Saved {path}", 8)
+        self.say(f"Saved {path.name} in {path.parent}", 8)
         return path
 
     def make_gif(self, flight: Flight | None = None) -> None:
@@ -441,7 +478,7 @@ class App:
             left.unlink(missing_ok=True)
         folder.rmdir()
         if process.returncode == 0 and target.exists():
-            self.say(f"Saved {target} ({target.stat().st_size / 1e6:.1f} MB)", 10)
+            self.say(f"Saved {target.name}, {target.stat().st_size / 1e6:.1f} MB, in {target.parent}", 10)
         else:
             self.say(f"The GIF was not made: {problem}", 10)
 
@@ -504,7 +541,7 @@ class App:
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             ui.mouse = ui.press = self.cursor = self._pressed_at = event.pos
             ui.focus = None
-            if self.tips.covers(event.pos):
+            if self.tips.covers(self, event.pos):
                 pass                    # its buttons are controls like any other
             elif self.chart.rect.collidepoint(event.pos):
                 self._drag = "chart"
@@ -516,7 +553,7 @@ class App:
                 self._click_chart(event.pos)
             self._drag = None
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
-            if self.chart.rect.collidepoint(event.pos) and not self.chart.oblique and not self.external:
+            if self.chart.rect.collidepoint(event.pos) and not self.external and not self.needs_the_map():
                 self.place_mark(self.chart.to_world(event.pos))
         elif event.type == pygame.MOUSEWHEEL:
             self._wheel(event.y)
@@ -530,10 +567,15 @@ class App:
         elif self.pad is not None:
             self._press_pad(self.pad.handle(event))
 
+    def _dismiss_tips(self) -> None:
+        """The user got going, so the notes on the chart have done their work."""
+        if self.tips.shown(self):
+            self.tips.finish()
+
     def _click_chart(self, at) -> None:
-        if self.chart.oblique or not self.flying:
+        if not self.flying or self.needs_the_map():
             return
-        self.tips.finish()
+        self._dismiss_tips()
         self.fly_to(self.chart.to_world(at), then=bool(self._modifiers() & pygame.KMOD_SHIFT))
 
     def _modifiers(self) -> int:
@@ -589,6 +631,8 @@ class App:
             self.paused = not self.paused
 
     def toggle_autopilot(self) -> None:
+        if self.watching:
+            return                      # a recording flies as it flew
         if self.session.hunt:
             self.say("In a hunt you fly. B ends the hunt.")
             return
@@ -663,7 +707,7 @@ class App:
         """Leave whatever is on top."""
         if self.ui.focus is not None:
             self.ui.focus = None
-        elif self.tips.active:
+        elif self.tips.shown(self):
             self.tips.finish()
         elif self.watching:
             self.close_flight()
@@ -681,7 +725,7 @@ class App:
         elif key == pygame.K_b:
             self.set_hunt(not self._home.hunt)
         elif key == pygame.K_x:
-            if self.cursor and self.chart.rect.collidepoint(self.cursor) and not self.chart.oblique:
+            if self.cursor and self.chart.rect.collidepoint(self.cursor) and not self.needs_the_map():
                 self.place_mark(self.chart.to_world(self.cursor))
         elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
             self.report()
@@ -689,7 +733,9 @@ class App:
             self.draw_bearing()
         elif key == pygame.K_v:
             self.toggle_mute()
-        elif key == pygame.K_F1:
+        elif key == pygame.K_F1:        # the notes are about the user's own map
+            self.close_flight()
+            self.chart.oblique = False
             self.tips.start()
         elif key == pygame.K_p:
             self.toggle_autopilot()
@@ -723,7 +769,7 @@ class App:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             pygame.image.save(self.window, str(path))
-            self.say(f"Saved {path}", 6)
+            self.say(f"Saved {path.name} in {path.parent}", 6)
         except (OSError, pygame.error) as problem:
             self.say(f"The picture was not saved: {problem}", 8)
 
@@ -733,7 +779,7 @@ class App:
             self.autopilot = False
             self.say("You are flying. P hands back to the autopilot.")
         self.session.route = []
-        self.tips.finish()
+        self._dismiss_tips()
 
     def steering(self) -> tuple[float, float] | None:
         """``(heading, throttle)`` from the keys held down or the gamepad, None without either."""
@@ -767,7 +813,7 @@ class App:
             self._watch_movie()
         if self.pad:
             self._move_crosshair(dt)
-        if self.paused or self.tips.active or not self.flying:
+        if self.paused or self.tips.shown(self) or not self.flying:
             return
         session, sim = self.session, self.sim
         sim.precision = bool(self._modifiers() & pygame.KMOD_SHIFT) and self.ui.focus is None and not session.route
@@ -789,7 +835,14 @@ class App:
                 self._record()
             if event == "collision" and self.sounds:
                 self.sounds.bump()
+            elif event == "found":
+                self._after_find()
         if sim.status != FLYING:
+            if session.hunt and session.mark is not None and sim.active.any():
+                why = sim.status.capitalize()       # the battery or the clock
+                sim.report(session.mark, late=True)
+                self._record()
+                self.say(f"{why}, so your mark counts as the report.", 8)
             self._finish_mission()
         elif self.sounds:
             self.sounds.listen(self.now, float(self.recorder.levels[-1]), sim.navigator.status)
@@ -848,11 +901,11 @@ class App:
         chart.blind = session.hunt and not self.over
         chart.route, chart.mark, chart.bearings = session.route, session.mark, session.bearings
         chart.rival = None
-        if self.rival:
+        if self.rival and not chart.blind:      # in a hunt it would lead the way to the jammer
             seconds = moment.time if recorder.cursor is not None or not self.over else math.inf
             chart.rival = (*self.rival.place(seconds), self.rival_name())
         chart.crosshair = self._by_pad
-        cursor = self.cursor if not self._drag and not self.tips.covers(self.cursor) else None
+        cursor = self.cursor if not self._drag and not self.tips.covers(self, self.cursor) else None
         chart.draw(target, moment, self.now, cursor)
         if self.column_rect:
             self.panel.draw(target, self.column_rect, steady, self._telemetry(recorder.reading if still else None))
@@ -878,6 +931,8 @@ class App:
             lines.append(f"A saved flight: {self.pilot.lower() if self.pilot == 'You' else 'the ' + self.pilot.lower()} flew it.")
         elif self.recorder.cursor is not None:
             lines.append("Replay. The mission is over." if self.over else "Looking back. The live flight waits.")
+        if self.rival and self.chart.blind:
+            lines.append("The other flight is shown once the hunt is over.")
         if self._movie:
             lines.append("Making the GIF. You can go on flying.")
         if self.now < self._notice_until:
@@ -971,14 +1026,16 @@ class App:
     def _save_preferences(self) -> None:
         chosen = {"theme": self.theme_key(), "unit": self.chart.unit, "animate": self.chart.animate,
                   "grid_step": self.chart.grid_step, "text_size": self.text_size, "tab": self.tab,
-                  "hunt": self._home.hunt, "tips_seen": not self.tips.active,
+                  "hunt": self._home.hunt, "tips_seen": self.tips.seen,
                   "volume": self.sounds.volume if self.sounds else 0.5,
                   "muted": self.sounds.muted if self.sounds else False}
         before = preferences.load()
         if self._remember:
             chosen["mission"] = preferences.mission_settings(self._home.sim)
-        elif "mission" in before:
-            chosen["mission"] = before["mission"]
+        else:               # this session was set up from outside: what was chosen before stays
+            chosen["hunt"] = before.get("hunt", False)
+            if "mission" in before:
+                chosen["mission"] = before["mission"]
         if not self.compact:
             chosen["window"] = list(self._windowed)
         elif "window" in before:
