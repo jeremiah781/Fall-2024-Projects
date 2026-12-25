@@ -314,7 +314,7 @@ def test_the_wingman_stands_still_beside_a_lead_that_hovers():
 
 @pytest.mark.parametrize("preset", ["Custom", "Challenging"])
 def test_the_wingman_never_enters_an_obstacle(preset):
-    """Measured on missions 0 to 99 of both presets: it came no nearer to one than 5.0002 m, which is its radius."""
+    """Measured on missions 0 to 99 of both presets: it came no nearer to one than 5.003 m, and its radius is 5 m."""
     for seed in range(12):
         sim = two_drones(seed, preset)
         radius = sim.config.world.drone_radius
@@ -356,7 +356,8 @@ def test_each_drone_turns_to_the_transmitter_it_hears_best():
     sim._sense(0.0, np.zeros(2))
     sim._sense(0.0, np.zeros(2), sim.wing)
     assert (sim.loudest, sim.wing.loudest) == (0, 1)
-    assert sim.wing.finder.bearing == pytest.approx(math.atan2(aside[1], aside[0]) % (2 * math.pi))
+    off = (sim.wing.finder.bearing - math.atan2(aside[1], aside[0]) + math.pi) % (2 * math.pi) - math.pi
+    assert abs(off) < math.radians(30)                  # away from the lead, give or take the error of its antenna
     assert sim.reading().wing.bearing == sim.wing.finder.bearing and sim.reading().bearing != sim.wing.finder.bearing
 
 
@@ -384,8 +385,23 @@ def test_two_lines_cross_at_a_fix_only_where_they_can():
     assert fix((0, 960), north_east, (100, 960), north_west, 1000) is None                      # beyond the field
 
 
+def test_the_first_pair_of_lines_does_not_cross_on_the_jammer():
+    """Measured on missions 0 to 199, before the first step: a fix in 137, half of them more than 78 m off.
+
+    The lead's first bearing has no error yet.  If the wingman's had none either, every one would be 0 m off.
+    """
+    errors = []
+    for seed in range(30):
+        sim = two_drones(seed)
+        wing = sim.wing
+        where = fix(sim.navigator.estimate, sim.finder.bearing, wing.navigator.estimate, wing.finder.bearing, 1000)
+        if where is not None:
+            errors.append(np.linalg.norm(where - sim.jammer))
+    assert len(errors) > 15 and np.median(errors) > 40
+
+
 def test_one_press_of_two_drones_gives_a_fix_near_the_jammer():
-    """Measured on missions 0 to 99: a fix in 69 of them, half of those within 109 m of the jammer."""
+    """Measured on missions 0 to 99: a fix in 69 of them, half of those within 98 m of the jammer."""
     errors, tries = [], 24
     for seed in range(tries):
         sim = two_drones(seed, use_energy=False)

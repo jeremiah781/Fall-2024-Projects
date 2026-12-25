@@ -309,7 +309,8 @@ def test_the_direction_finder_can_be_in_the_observation():
         assert 0 < b[18] == pytest.approx(1 - finder.spread / math.radians(60), abs=1e-6)
         off.append(math.remainder(finder.bearing - math.atan2(gap[1], gap[0]), 2 * math.pi))
         a, b = plain.step(action)[0], env.step(action)[0]
-    assert 0.01 < np.abs(off).mean() < 1                # what is measured is near the truth, and never the truth
+    assert abs(off[0]) < 1e-9 < np.abs(off[1:]).min()   # exact at the first moment of a mission only
+    assert 0.01 < np.abs(off).mean() < 1                # what is measured is near the truth, but it is not the truth
     near = b[18]
     env.sim.jammer = env.sim.position + [900.0, 0.0]    # far off the field: hardly heard, so not sure
     assert env.step(0)[0][18] < near - 0.2
@@ -317,7 +318,10 @@ def test_the_direction_finder_can_be_in_the_observation():
 
 def test_the_direction_finder_goes_with_the_other_options():
     hidden = DroneJammerEnv(reveal_state=False, spectrogram=False, direction_finder=True)
-    assert not hidden.reset(seed=0)[0][2:4].any() and hidden.reset(seed=0)[0][16:18].any()
+    hidden.reset(seed=0)
+    observation, finder = hidden.step(0)[0], hidden.sim.finder
+    assert not observation[2:4].any()       # the jammer stays hidden, and the antenna still says what it measures
+    assert observation[16:18] == pytest.approx([math.cos(finder.bearing), math.sin(finder.bearing)], abs=1e-6)
     stacked = DroneJammerEnv(frame_stack=2, spectrogram=False, direction_finder=True)
     first, second = stacked.reset(seed=0)[0], stacked.step(0)[0]
     assert first.shape == (38,) and np.array_equal(first[19:], second[:19]) and stacked.observation_space.contains(second)

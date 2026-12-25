@@ -140,11 +140,11 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 | 86 | **Mission numbers.** Shown in the window, typed to fly one, and the same as the seed of an episode. `Z` starts the same mission again. |
 | 87 | **The window remembers** its size, tab, text size, sound, game and every setting of the mission. |
 | 88 | **A record** of all missions with best scores, a plot of how you are doing, and the last 60 flights to watch. |
-| 89 | **Four notes for the first flight.** The drone waits while you read. `F1` shows them again. |
+| 89 | **A guided first hunt** in place of the four notes. Five cards on the chart take a new user through a hunt, and each waits until the thing is done: fly, rule a line, rule a second from one side, mark where they cross, report. The map was found by measuring: of the 23 missions in the first 28,000 that suit a first hunt, it is the one on which a careful beginner, flown by script, scores most, 48 of 100. `F1` flies it again. |
 | 90 | **Text size**, separate from the size of the window. |
 | 91 | **Sound.** A beep quickens and climbs with the jamming; losing and regaining GPS have their own. `V` mutes it. |
 | 92 | **Gamepad**, with any heading and any speed. |
-| 93 | **An example that learns**, in 45 seconds and with NumPy alone. |
+| 93 | **An example that learns**, in a quarter of a minute and with NumPy alone. |
 | 94 | **Flight files and GIFs.** Files that cannot carry code; GIFs of one to five megabytes. |
 | 95 | **Two flights on one map**, you against yourself, the autopilot or an agent, with the figures side by side. |
 | 96 | **Two or three jammers**, reported one after the other, and **jammers on the move**, which make old bearing lines go stale. |
@@ -153,6 +153,14 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 | 99 | **Nothing is lost in a crash.** The flight in the air is saved every few seconds and offered at the next start; an error leaves a report to send. Settings, the record and flights are written so that a power cut cannot leave half a file. |
 | 100 | **Today's hunt.** One map a day with the same settings for everyone, and the result in one line to pass on. |
 | 101 | **A debrief after each hunt**: where the points went, how close the bearing lines passed, and whether they crossed at a useful angle. |
+| 102 | **Training on several cores.** `examples/train.py --cores 4` flies the practice missions in four processes and gives the same agent, bit for bit, as one core. With the radio picture left out of practice, the usual run takes a quarter of a minute where it took 39 s, and 5 s on four cores. |
+| 103 | **An agent that hunts by radio alone.** `examples/hunt_by_radio.py` is never told where the jammer is. It learns in 20 seconds to fly by the drone's direction finder, which `direction_finder=True` puts in the observation, and then finds 197 of 200 jammers it has never seen. A first version that went by loudness alone found 46. |
+| 104 | **Tests that run themselves.** Every push runs Ruff and all the tests on GitHub, on Linux, Windows and macOS with three versions of Python. |
+| 105 | **A double-click app.** The same runs build the window as an app for the three systems, so nobody has to install Python to try it. |
+| 106 | **Fake GPS.** The transmitter can send counterfeit satellite signals instead of jamming. Where they are the stronger ones the receiver follows them without noticing: the signal looks better than ever, the Receiver tab stays calm, and the position walks off at 3 m a second, as far as 250 m. The chart shows the fake over the real signal, a thin blue line shows how far the drone has been led, and agents get the same with `jammer_kind="spoof"`. |
+| 107 | **A check against fake GPS.** The drone compares where GPS says it went with what its motion sensors felt. On 200 missions it knew within 3.3 s of being taken over, half of the time within 2.3 s, and on 240 flights without a spoofer, half of them in storms among moving obstacles, it raised no false alarm. From then on it flies on dead reckoning, as under a jammer. |
+| 108 | **A wingman.** Setup can add a second drone (`--drones 2`, or `drones=2` in the environment). It flies itself, 150 m beside the first and across the direction of the jammer, and takes bearings of its own. `O` rules a line from each drone at the same moment and a blue ring marks where the two cross: from 400 m as good as two lines ruled 150 m apart by one drone, without the flying in between. Flights, replays, comparisons and GIFs show it, and the Record tab marks the hunts that had one. |
+| 109 | **The direction finder in the observation.** `direction_finder=True` appends the bearing that the drone's antenna measures and how sure it is, so an agent can train with the instrument the autopilot flies by. It is off unless asked for, and the rest of the observation stays where it was. |
 
 ## Left out on purpose
 
@@ -165,7 +173,3 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 
 - Rain and fog weaken the jammer by up to 6 dB together. The original script did this too and it makes a better game, but over a kilometre the real effect at this frequency is close to nothing.
 - Numbers in the tables were measured on a four-core machine without a graphics card. Frame times on yours will differ.
-| 102 | **Training on several cores.** `examples/train.py --cores 4` flies the practice missions in four processes and gives the same agent, bit for bit, as one core. With the radio picture left out of practice, the usual run takes a quarter of a minute where it took 39 s, and 5 s on four cores. |
-| 103 | **An agent that hunts by radio alone.** `examples/hunt_by_radio.py` is never told where the jammer is. It learns in 20 seconds to fly by the drone's direction finder, which `direction_finder=True` puts in the observation, and then finds 197 of 200 jammers it has never seen. A first version that went by loudness alone found 46. |
-| 104 | **Tests that run themselves.** Every push runs Ruff and all the tests on GitHub, on Linux, Windows and macOS with three versions of Python. |
-| 105 | **A double-click app.** The same runs build the window as an app for the three systems, so nobody has to install Python to try it. |

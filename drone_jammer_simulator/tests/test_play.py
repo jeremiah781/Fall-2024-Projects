@@ -244,6 +244,17 @@ def test_watching_a_flight_leaves_the_own_one_waiting(veteran):
     assert app.sim.time > time
 
 
+def test_a_slider_held_when_a_flight_is_opened_leaves_the_flight_alone(app):
+    app.tab = "Setup"
+    rect, flight = places(app)["Moving obstacles"], flown(9, 5.0)
+    share = flight.sim.config.world.dynamic_obstacle_ratio
+    app.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(rect.right - 8, rect.centery)))        # at 100 %
+    app.draw()
+    app.open_flight(flight)                                 # as a file dropped on the window is
+    app.draw()
+    assert app.watching and flight.sim.config.world.dynamic_obstacle_ratio == share < 1
+
+
 def test_comparing_flies_the_same_mission(veteran):
     app = veteran
     click(app, places(app)[("row", 0)].center)
@@ -781,7 +792,7 @@ def test_a_hunt_ends_with_a_debrief(app):
     app.place_mark(sim.jammer + 160 * inward)
     app.report()
     first, second, third = app.session.debrief
-    assert first == "Points lost: the mark 75." and "crossing at 0°" in second and "wide angle" in third
+    assert first == "Points lost: the mark 75." and "crossing at 0°" in second and "aim for 60°" in third
     app.draw()
     app.recorder.cursor = 0.0
     app.new_mission()
@@ -823,7 +834,7 @@ def test_one_press_rules_a_line_from_each_drone(pair):
     assert len(app.session.bearings) == 2 and np.allclose(app.session.fixes[0], place)       # where the two cross
     sim.wing.finder.bearing = sim.finder.bearing        # side by side they never meet
     press(app, pygame.K_o)
-    assert len(app.ruled_lines()) == 4 and app.session.fixes[1] is None and "No fix" in app._notice
+    assert len(app.ruled_lines()) == 4 and app.session.fixes[1] is None and "No ring" in app._notice
     for _ in range(5):
         press(app, pygame.K_o)
     assert len(app.session.bearings) == 12 and len(app.ruled_lines()) == 14
@@ -850,13 +861,18 @@ def test_the_debrief_says_where_a_pair_crossed(pair):
 
 
 @pytest.mark.parametrize("presses", [1, 2])
-def test_a_miss_with_one_pair_asks_for_a_second(pair, presses):
+@pytest.mark.parametrize("ring", [True, False])
+def test_a_miss_with_one_pair_asks_for_a_second(pair, presses, ring):
     app = pair
     aim(app, ahead(app))
+    if not ring:
+        app.sim.wing.finder.bearing = app.sim.finder.bearing        # side by side: no crossing, no ring
     for _ in range(presses):
         app.draw_bearing()
+    assert (app.session.fixes[-1] is not None) == ring
     app.place_mark(app.sim.jammer + [70.0, 0.0])
     app.report()
+    assert ("crossed" if ring else "crossing at 0°") in app.session.debrief[1]
     advice = [line for line in app.session.debrief if "second pair from another place" in line]
     assert len(advice) == (presses == 1) and not any("60°" in line for line in app.session.debrief)
 
@@ -882,11 +898,49 @@ def test_todays_hunt_is_flown_alone(pair):
     app = pair
     app.fly_daily()
     assert app.is_daily and app.sim.wing is None
-    app.tab = "Setup"
-    click(app, places(app)[("drones", 2)].center)
+    app.set_drones(2)
     assert app.is_daily and app.sim.wing is None and "flown alone" in app._notice
     press(app, pygame.K_n)
     assert app.sim.wing is not None                     # the user's own settings are back
+    app.fly_mission(daily_number())                     # today's map with a wingman is a mission like any other
+    assert app.session.hunt and app.sim.wing is not None and not app.is_daily
+    assert f"mission {daily_number()}, a hunt with two drones" in app.result_text()
+
+
+def test_todays_hunt_keeps_its_settings(app):
+    app.fly_daily()
+    app.tab = "Setup"
+    shown = places(app)
+    assert ("game", "Hunt") in shown and ("theme", "Night") in shown        # the game and the chart stay the user's
+    assert not {("preset", "Easy"), ("drones", 2), ("jammers", 3), ("kind", "Noise"), "spoof check", "Jammer power"} & set(shown)
+    press(app, pygame.K_e)
+    press(app, pygame.K_j)
+    assert app.sim.preset == "Custom" and app.sim.config.radio.jammer_kind == "sweep" and "standard settings" in app._notice
+    assert app.is_daily
+
+
+def test_setup_switches_the_check_of_gps(app):
+    app.tab = "Setup"
+    assert app.sim.config.radio.spoof_check
+    click(app, places(app)["spoof check"].center)
+    assert not app.sim.config.radio.spoof_check and app._notice == "The drone believes whatever GPS says."
+    click(app, places(app)["spoof check"].center)
+    assert app.sim.config.radio.spoof_check
+
+
+def test_a_slider_held_when_its_form_is_locked_lets_go(app):
+    app.tab = "Setup"
+    pass_time(app, 1)
+    path = app.save_flight()
+    at = places(app)["Moving obstacles"].center
+    app.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, pos=at, button=1))
+    app.draw()
+    assert app.ui.active == "Moving obstacles"
+    app.open_flight(path)                               # a flight dropped on the window while the slider is held
+    before = app.sim.config.world.dynamic_obstacle_ratio
+    app.handle(pygame.event.Event(pygame.MOUSEMOTION, pos=(at[0] + 80, at[1]), rel=(80, 0), buttons=(1, 0, 0)))
+    app.draw()
+    assert app.ui.active is None and app.sim.config.world.dynamic_obstacle_ratio == before
 
 
 def test_two_drones_are_remembered(home):
@@ -924,6 +978,9 @@ def test_a_table_from_before_the_wingman_still_reads(home):
     again = Record(home)
     assert [(entry.mission, entry.drones) for entry in again.entries] == [(1000, 1), (3, 2)]
     assert (home / "record.csv").read_text().splitlines()[0].endswith(",file,drones")
+    # A spreadsheet program that saves the table fills the gap in the old line with an empty cell.
+    (home / "record.csv").write_text((home / "record.csv").read_text().replace("old.flight\r\n", "old.flight,\r\n"))
+    assert [(entry.mission, entry.drones) for entry in Record(home).entries] == [(1000, 1), (3, 2)]
 
 
 def test_a_flight_of_two_drones_is_watched_compared_and_marked(pair, tmp_path):

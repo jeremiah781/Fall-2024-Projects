@@ -41,7 +41,7 @@ class MotionCheck:
         self.surplus = (0.0, 0.0)       # m that GPS moved and the sensors did not feel, at the alarm
         self.trusting = True
         self._gap = None                # m, GPS minus sensors, smoothed as the estimate is
-        self._past: deque = deque()     # (time, gap east, gap north, how rough the fix was) over the window
+        self._past: deque = deque()     # (time, gap east, gap north, how rough the fix was, too strong) over the window
         self._trusted = None            # the gap before the alarm, if there was a fix to trust then
         self._from_start = True         # comparing since the mission began, where the drone knew its place
 
@@ -78,10 +78,10 @@ class MotionCheck:
             return self.trusting        # the first second only gathers fixes
         past = self._past
         if not past or clock - past[-1][0] > 0.099:
-            past.append((clock, x, y, rough))
+            past.append((clock, x, y, rough, too_strong))
         while clock - past[0][0] > WINDOW + 1e-9:
             past.popleft()
-        then, was_x, was_y, _ = past[0]
+        then, was_x, was_y, _, was_strong = past[0]
         surplus = (x - was_x, y - was_y)
         apart = math.hypot(*surplus)
         whole = clock - then > WINDOW - 0.2     # the window reaches back as far as it should
@@ -96,8 +96,10 @@ class MotionCheck:
                     self.trusting, self.surplus, self._since = False, surplus, clock
                     # The first fix of the window was a good one if GPS had been believed for
                     # the whole of it, or since the start of the mission.  A check that began
-                    # in mid-flight a moment ago has no fix that it ever trusted.
-                    self._trusted = (was_x, was_y) if whole or self._from_start else None
+                    # in mid-flight a moment ago has no fix that it ever trusted.  Nor has one
+                    # whose window began with a signal too strong to be the sky's: a slow fake
+                    # had the receiver before the check began, and that fix was its own.
+                    self._trusted = (was_x, was_y) if self._from_start or (whole and not was_strong) else None
         elif (whole and apart < ALARM / 2 and not too_strong
               and self._agreeing(x, y, max(entry[3] for entry in past)) == len(past)):
             # GPS has moved with the sensors for a whole window, from its first fix to its
@@ -122,14 +124,14 @@ class Navigator:
     "spoofed" only once the drone has found that out.
     """
 
-    def __init__(self, position, rng: np.random.Generator, sensors: np.random.Generator | None = None):
+    def __init__(self, position, rng: np.random.Generator, sensors: np.random.Generator):
         self.estimate = np.asarray(position, dtype=float).copy()
         self.status = LOCKED
         self._rng = rng
         self._drift = np.zeros(2)       # m/s, velocity error of dead reckoning
         self.cn0 = None                 # dB-Hz, averaged
-        # What only a spoofer brings into play draws from numbers of its own.
-        sensors = sensors or np.random.default_rng(0)
+        # What only a spoofer brings into play draws from ``sensors``, numbers of its own: with
+        # those of the mission it would change flights that never meet one.
         self.spoofed = False
         self.pull = np.zeros(2)         # m by which the fake has led the fix away from the truth
         self._fake = None               # dB, the fake over the real signal, averaged
@@ -192,8 +194,7 @@ class Navigator:
             fix += self.pull
         if not radio.spoof_check:
             self.check.rest()
-        elif not self.check.believes(fix.tolist(), moved, rough,
-                                     self.status == SPOOFED and cn0 > strongest_real_cn0(radio), dt):
+        elif not self.check.believes(fix.tolist(), moved, rough, cn0 > strongest_real_cn0(radio), dt):
             if self.status != SPOOFED:
                 # Back to the last fix that was trusted, and on from there as without GPS.
                 self.status = SPOOFED
@@ -233,6 +234,12 @@ class DirectionFinder:
         keep = math.exp(-dt / 1.2)
         self._error = keep * self._error + math.sqrt(1 - keep ** 2) * self._rng.normal(0, self.spread)
         self.bearing = (true_bearing + self._error) % (2 * math.pi)
+
+    def settle(self) -> None:
+        """Take on the error of an antenna that has been turning for a while, in place of the none it starts with."""
+        error = float(self._rng.normal(0, self.spread))
+        self.bearing = (self.bearing + error - self._error) % (2 * math.pi)
+        self._error = error
 
 
 FIX_ANGLE = math.radians(15)    # bearing lines that cross at less run too nearly side by side to say where

@@ -51,8 +51,9 @@ class DroneJammerEnv(gym.Env):
 
     ``direction_finder=True`` appends what the drone's direction-finding antenna
     measures: the cosine and sine of the bearing to the loudest jammer, and how sure
-    it is, from 1 (no spread) down to 0 (a spread of 60° or more).  The bearing is
-    noisy where the signal is weak and thrown off by walls; it is never the truth.
+    it is, from 1 (no spread) down to 0 (a spread of 60° or more).  The bearing is a
+    measurement, not the truth: exact only at the first moment of a mission, then
+    noisy where the signal is weak and thrown off by walls.
 
     **Episode end** ``terminated`` when every jammer is reached or the battery is
     empty, ``truncated`` when the mission clock runs out (300 s, 3000 steps) or

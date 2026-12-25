@@ -100,7 +100,7 @@ class RecordTab:
             r = pen.px(5 if entry is self.chosen else 4)
             pen.disc(target, at, r, theme.nav if entry.found else theme.paper, theme.nav, 1.6)
             if entry.drones > 1:        # a small dot beside it: a wingman flew along
-                pen.disc(target, (at[0] + r + pen.px(3), at[1] - r - pen.px(1)), pen.px(2), theme.nav)
+                pen.disc(target, (at[0] + r + pen.px(4), at[1] - r - pen.px(1)), pen.px(3), theme.nav)
             away = math.dist(at, ui.mouse)
             if away < reach:
                 near, reach = (entry, at), away
@@ -149,7 +149,7 @@ class RecordTab:
                     ends = columns[[c[0] for c in columns].index(name) + 1][1]
                     room = round((ends - part) * rect.width) - pen.px(8)
                     if name == "Result" and entry.drones > 1:       # two small drones at the end of the column
-                        room -= pen.px(34)
+                        room -= pen.px(45)
                         self._show_pair(target, (line.x + ends * rect.width - pen.px(30), line.centery),
                                         theme.paper if chosen else theme.nav, theme.ink if chosen else theme.paper)
                     pen.text(target, pen.fit(words, "body", room), (line.x + pen.px(8) + part * rect.width, line.centery),
@@ -165,8 +165,8 @@ class RecordTab:
     def _show_pair(self, target, at, color, rim) -> None:
         """The mark of a mission flown with a wingman: the drone and, smaller, a second one."""
         pen = self.app.pen
-        symbols.drone(pen, target, at, math.pi / 2, color, rim, 18)
-        symbols.drone(pen, target, (at[0] + pen.px(15), at[1] + pen.px(2)), math.pi / 2, color, rim, 14)
+        symbols.drone(pen, target, at, math.pi / 2, color, rim, 22)
+        symbols.drone(pen, target, (at[0] + pen.px(19), at[1] + pen.px(2)), math.pi / 2, color, rim, 17)
 
     def _draw_buttons(self, target, rect) -> None:
         """What can be done with the chosen mission, or with the flight on the chart."""

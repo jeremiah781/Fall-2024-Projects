@@ -83,8 +83,11 @@ def test_agents_come_back_as_they_were_saved(train, radio, tmp_path):
         radio.Policy.load(tmp_path / "old")
 
 
-def test_the_hunter_cannot_peek(radio):
+def test_the_hunter_cannot_peek(radio, monkeypatch):
     env = radio.world()         # the very environment the example flies in
+    # A trial asks for its world in another way and would be handed a second one.  From here on there
+    # is only this one, so whichever way a hunter reaches for a world, it gets the one that flies on.
+    monkeypatch.setattr(radio, "world", lambda *args, **kwargs: env)
     assert not env.reveal_state and not env.reset(seed=3)[0][2:4].any()     # no jammer position in what it is given
 
     def twice(hunter) -> tuple[list, list]:
@@ -103,12 +106,12 @@ def test_the_hunter_cannot_peek(radio):
         return actions, again
 
     def peeking(look):
-        """A hunter that takes its bearing from the world behind the observation."""
+        """A hunter that takes its bearing from the world behind the observation, reached as a trial reaches it."""
         def hunter():
             policy = by_compass(radio)
 
             def best(observation):
-                angle = look(env.sim)
+                angle = look(radio.world(None).sim)
                 return radio.Policy.best(policy, np.concatenate([observation[:16], [math.cos(angle), math.sin(angle)],
                                                                  observation[18:]]))
             policy.best = best

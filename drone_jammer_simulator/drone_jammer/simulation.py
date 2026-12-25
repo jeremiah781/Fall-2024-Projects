@@ -481,6 +481,9 @@ class Simulation:
         wing.position = self._abeam(wing.side, part * self.wing_span)
         wing.navigator.estimate = wing.position.copy()
         self._sense(0.0, np.zeros(2), wing)
+        # The lead's first bearing is exact, as it always was.  A second one as good would put
+        # the crossing of the first pair right on the jammer.
+        wing.finder.settle()
         return wing
 
     def _move_wingman(self, dt: float) -> None:

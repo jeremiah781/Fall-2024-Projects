@@ -8,7 +8,9 @@ import pytest
 
 from drone_jammer import DroneJammerEnv, Simulation
 from drone_jammer.__main__ import parse
+from drone_jammer.gui import symbols
 from drone_jammer.gui.app import App
+from drone_jammer.gui.chart import WING_SYMBOL
 from drone_jammer.gui.draw import Pen
 from drone_jammer.gui.panel import headline
 from drone_jammer.gui.theme import THEMES, get_theme
@@ -106,6 +108,24 @@ def test_every_view_draws_with_two_drones(theme, compact):
     assert np.linalg.norm(shown.wing.position - first.wing.position) < 80 and shown.wing is not app.recorder.reading.wing
     app.draw()
     app.close()
+
+
+def test_the_wingman_keeps_clear_of_the_compass_rose_at_every_text_size(monkeypatch):
+    """Large text makes the rose larger and the chart smaller, until the wingman would sit on the rose's figures."""
+    drawn, rose = [], symbols.rose
+    monkeypatch.setattr(symbols, "rose", lambda pen, target, center, color, halo, radius=86:
+                        (drawn.append(radius), rose(pen, target, center, color, halo, radius)))
+    for size in ((1600, 1000), (1366, 768), (1024, 768), (1000, 1300)):
+        for text_size in ("Normal", "Large", "Largest"):
+            app = App(Simulation(seed=5), offscreen=True, size=size, text_size=text_size)
+            app.draw()
+            assert drawn[-1] == 86                      # alone, the rose is the one it always was
+            app.set_drones(2)
+            app.draw()
+            apart = app.sim.wing_span * app.chart.pixels_per_metre      # on the screen, with the wingman at its station
+            assert apart - app.pen.px(WING_SYMBOL) / 2 > app.pen.px(drawn[-1]), (size, text_size)
+            app.close()
+    assert set(drawn) == {56, 86}                       # a wingman far enough away leaves the rose as it is
 
 
 def test_figures_on_the_height_lines_keep_clear_of_the_wingman():
@@ -613,6 +633,7 @@ def test_every_view_draws_with_a_spoofer(theme, check):
 
 
 def test_the_header_says_what_gps_claims_and_what_is_true():
+    from dataclasses import replace
     app = spoofed(size=(1280, 800))
     pass_time(app, 8)
     reading = app.recorder.readings[-1]
@@ -623,11 +644,13 @@ def test_the_header_says_what_gps_claims_and_what_is_true():
     pass_time(app, 5)
     title, words, alarm = headline(app, app.recorder.readings[-1])
     assert (title, alarm) == ("Fake GPS", True) and words.startswith("GPS and the motion sensors disagree. Dead reckoning is ")
+    freed = replace(app.recorder.readings[-1], spoofed=False)       # fading lets the receiver go while the spoofer sends on
+    assert headline(app, freed)[1].startswith("GPS is real again. ")    # so the words claim nothing about the spoofer
     app.toggle_autopilot()                              # hover, while the spoofer falls all but silent
     app.sim.config.radio.jammer_eirp_dbm -= 30
     pass_time(app, 2)
     title, words, alarm = headline(app, app.recorder.readings[-1])
-    assert (title, alarm) == ("Fake GPS", True) and words.startswith("The fake is gone. The drone is making sure, still ")
+    assert (title, alarm) == ("Fake GPS", True) and words.startswith("GPS is real again. The drone is making sure, still ")
     pass_time(app, 6)
     assert headline(app, app.recorder.readings[-1])[0] == "GPS locked"
     app.sim.config.radio.jammer_eirp_dbm += 30
@@ -653,10 +676,9 @@ def test_a_spoofer_is_never_called_a_jammer(monkeypatch):
     assert any(words.endswith("dB-Hz, too strong") for words in seen["Receiver"])
     assert any(words.startswith("Every bit arrives, but the position is fake: ") for words in seen["Receiver"])
     assert {"Spoofer, sends fake GPS", "Where fake GPS wins", "Mark the spoofer in a hunt"} <= set(seen["Legend"])
-    assert {"It sends", "Fake GPS", "-27 dBm"} <= set(seen["Setup"])
+    assert {"It sends", "Fake GPS", "-27 dBm", "Spoofers", "Spoofer power"} <= set(seen["Setup"])
     assert any(words.endswith("dB off the spoofer's signal.") for words in seen["Weather"])
-    named = {words for tab in TABS for words in seen[tab] if "jam" in words.lower()}
-    assert named == {"Jammers", "Jammer power"}         # the two settings keep their names
+    assert not [words for tab in TABS for words in seen[tab] if "jam" in words.lower()]     # nothing calls it a jammer
     app.close()
 
 
@@ -677,6 +699,26 @@ def test_the_lie_is_drawn_from_the_drone_to_where_it_thinks_it_is(monkeypatch):
     pass_time(app, 10)
     words, shown = label(app)
     assert not shown and float(words[:-2]) < 15
+    app.close()
+
+
+def test_the_metres_stay_on_the_chart_when_the_drone_thinks_it_is_off_it(monkeypatch):
+    from dataclasses import replace
+    app = spoofed(size=(1600, 1000))
+    pass_time(app, 1)
+    lettered_at, original = {}, Pen.text
+
+    def spy(pen, target, text, *rest, **options):
+        lettered_at[text] = original(pen, target, text, *rest, **options)
+        return lettered_at[text]
+    monkeypatch.setattr(Pen, "text", spy)
+    reading, chart = app._shown_reading(), app.chart
+    for way in ([0.6, 0.8], [1.0, 0.0], [-0.8, -0.6]):      # past the north edge, the east edge and the south-west corner
+        chart.draw(app.window, replace(reading, estimate=reading.position + 1200.0 * np.array(way)), 0.0)
+        assert chart.rect.contains(lettered_at.pop("1200 m"))
+    chart.zoom, chart.follow = 4.0, True                # nor when it is past the part of the field in view
+    chart.draw(app.window, replace(reading, estimate=reading.position + [150.0, 80.0]), 0.0)
+    assert chart.rect.contains(lettered_at.pop("170 m"))
     app.close()
 
 

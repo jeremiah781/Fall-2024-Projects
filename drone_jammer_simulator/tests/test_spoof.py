@@ -235,6 +235,16 @@ def test_a_fake_that_has_stopped_pulling_is_still_not_believed():
     assert hovering(15, 0.0)[-1]                    # the truth is where the sensors expect it
 
 
+def test_a_drone_led_away_from_its_first_fix_knows_where_it_started():
+    """A mission that begins within reach of the spoofer: the window never was whole, but the start was known."""
+    check, rng = MotionCheck(np.random.default_rng(1)), np.random.default_rng(2)
+    # Hovering, while the fixes walk east at 3 m/s from the very first, stop after 30 m and stay there for a minute.
+    fixes = [[500.0 + min(3.0 * k / 10, 30.0), 500.0] + rng.normal(0, 1.5, 2) for k in range(600)]
+    believed = [check.believes(fix.tolist(), (0.0, 0.0), 1.0, False, 0.1) for fix in fixes]
+    caught = believed.index(False)
+    assert caught < 40 and not any(believed[caught:])
+
+
 def led_away(seconds, until):
     """What the check makes of a hovering drone whose fixes are led east at 3 m/s until the fake lets go."""
     check, rng = MotionCheck(np.random.default_rng(1)), np.random.default_rng(2)
@@ -262,6 +272,30 @@ def test_a_check_switched_on_too_late_has_no_fix_to_go_back_to():
     sim.config.radio.jammer_eirp_dbm -= 20
     hover(sim, 10)
     assert sim.navigator.status == "locked" and fix_error(sim) < 4     # so the next steady fix is all it has
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_a_check_switched_on_under_a_slow_fake_does_not_trust_its_fixes_either(seed):
+    """At 1.3 m/s the alarm comes after a whole window, whose first fix was the fake's: too strong to be the sky's."""
+    sim = hover(open_field(check=False, pull=1.3, seed=seed), 20)
+    sim.config.radio.spoof_check = True
+    hover(sim, 20)
+    assert sim.navigator.status == SPOOFED and fix_error(sim) > 15
+    sim.config.radio.jammer_eirp_dbm -= 20
+    hover(sim, 12)
+    assert sim.navigator.status == "locked" and fix_error(sim) < 4
+
+
+def test_a_check_that_began_in_mid_flight_on_true_gps_keeps_the_fix_it_trusted():
+    """GPS came back from a jammer, or the check was switched on, well before the fake took the receiver."""
+    check, rng = MotionCheck(np.random.default_rng(1)), np.random.default_rng(2)
+    check.rest()
+    # Hovering: ten seconds of true fixes, then led east at 3 m/s by a signal that is too strong,
+    # then left 30 m off for a minute by one that is not.
+    offs = [0.0] * 100 + [3.0 * k / 10 for k in range(1, 100)] + [30.0] * 600
+    believed = [check.believes([500.0 + off + rng.normal(0, 1.5), 500.0 + rng.normal(0, 1.5)], (0.0, 0.0), 1.0, 0 < off < 30, 0.1)
+                for off in offs]
+    assert all(believed[:100]) and not any(believed[140:])
 
 
 def test_switching_the_check_off_makes_the_drone_believe_again():

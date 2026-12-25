@@ -652,9 +652,13 @@ class Chart:
     def _draw_symbols(self, target, reading) -> None:
         theme, pen = self.theme, self.pen
         at, believed = self.to_screen(reading.position), self.to_screen(reading.estimate)
+        # Large text makes the rose larger and the chart smaller.  A wingman that would come
+        # to sit on the rose gets a smaller one, with a shorter lobe, to fly beside.
+        close = reading.wing is not None and self.sim.wing_span * self.pixels_per_metre < pen.px(110)
+        radius, reach = (56, 42) if close else (86, 62)
         symbols.bearing_lobe(target, at, reading.bearing, reading.bearing_spread,
-                             pen.px(20), pen.px(62), theme.jam, theme.land[2])
-        symbols.rose(pen, target, at, theme.nav, theme.land[2])     # its figures stay readable over the lobe
+                             pen.px(20), pen.px(reach), theme.jam, theme.land[2])
+        symbols.rose(pen, target, at, theme.nav, theme.land[2], radius)     # its figures stay readable over the lobe
         if reading.wing is not None:
             self._draw_wingman(target, reading.wing)
         for k in self.visible_jammers(reading):
@@ -670,11 +674,7 @@ class Chart:
         if apart > pen.px(12):
             symbols.drone(pen, target, believed, heading, theme.nav, theme.paper, 28, hollow=True)
             if led and reading.fix_error >= 5:
-                # How far the lie has got: on past the place it leads to, and clear of the compass rose.
-                away = (believed - at) / apart
-                side = "midleft" if away[0] > 0.5 else "midright" if away[0] < -0.5 else "midtop" if away[1] > 0 else "midbottom"
-                pen.text(target, say_distance(reading.fix_error, self.unit), at + away * max(apart + pen.px(20), pen.px(106)),
-                         "strong", theme.nav, side, halo=theme.paper)
+                self._draw_metres_off(target, at, believed, say_distance(reading.fix_error, self.unit))
         symbols.drone(pen, target, at, heading, theme.nav, theme.paper)
 
     def _draw_wingman(self, target, wing) -> None:
@@ -688,6 +688,34 @@ class Chart:
             dashes(target, theme.nav, [at.tolist(), believed.tolist()], 3, 4, 1.4)
             symbols.drone(pen, target, believed, heading, theme.nav, theme.paper, 22, hollow=True)
         symbols.drone(pen, target, at, heading, theme.nav, theme.paper, WING_SYMBOL)
+
+    def _draw_metres_off(self, target, at, believed, words) -> None:
+        """How far the lie has got: on past the place it leads to, and clear of the compass rose.
+
+        Where the chart ends before that, beside the last of the line that it shows.
+        """
+        pen, nav, paper = self.pen, self.theme.nav, self.theme.paper
+        room = self.rect.inflate(-pen.px(6), -pen.px(6))
+        box = pen.lettering(words, "strong", nav, paper).get_rect()     # the room the figure takes, halo and all
+
+        def set_on(spot, way) -> str:
+            """Set the figure on past ``spot`` in the direction ``way``.  Returns the side of it that lies at the spot."""
+            side = "midleft" if way[0] > 0.5 else "midright" if way[0] < -0.5 else "midtop" if way[1] > 0 else "midbottom"
+            setattr(box, side, (round(spot[0]), round(spot[1])))
+            return side
+        apart = math.dist(at, believed)
+        away = (believed - at) / apart
+        side = set_on(at + away * max(apart + pen.px(20), pen.px(106)), away)
+        if not room.contains(box):
+            shown = self.rect.clipline(at.tolist(), believed.tolist())
+            if not shown:
+                return
+            aside = np.array([-away[1], away[0]])
+            if aside @ (np.array(room.center) - shown[1]) < 0:      # of the two sides, the one with the room
+                aside = -aside
+            side = set_on(shown[1] + aside * pen.px(18), aside)
+            box.clamp_ip(room)
+        pen.text(target, words, getattr(box, side), "strong", nav, side, halo=paper)
 
     def _draw_debug(self, target, reading) -> None:
         """The geometry the physics uses: clearances, capture circle, steering rays."""

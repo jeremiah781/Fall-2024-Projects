@@ -82,7 +82,7 @@ class Lesson:
         self.waiting = not self.seen        # it begins by itself, at the start of this session or not at all
         self.game, self.after = False, 0    # what follows the lesson: hunt or free flight, and the number of the mission
         self.card = pygame.Rect(0, 0, 0, 0)        # where it was drawn last
-        self._words = self._words_for = None
+        self._words = None
         self._start_over()
         self.step = None                    # the card the user is at, None while no lesson is flown
 
@@ -121,6 +121,7 @@ class Lesson:
         self._along = []                        # places along the lines, which the card is not to hide
         self._looked = None                     # for what the place of the card was last looked at
         self._aside = None                      # s until which the aside stays: None before the limit line, 0 after it
+        self._words_for = None                  # what the words of the card were worked out for: no flight as yet
 
     def finish(self) -> None:
         """It is over or not wanted, and will not come by itself again."""
@@ -301,8 +302,11 @@ class Lesson:
                  *((at, pen.px(34), 8) for at in jammers)]
         if point is not None:
             clear.append((point, ring + pen.px(12), 8))
+        under = [drone] if self.step < OVER else [*jammers]     # to stand on these is worse than to stand near them
         if chart.mark is not None:
-            clear.append((chart.to_screen(chart.mark).tolist(), pen.px(24), 8))
+            under.append(chart.to_screen(chart.mark).tolist())
+            clear.append((under[-1], pen.px(24), 8))
+        clear += [(at, 1, 16) for at in under]
         if self._along:
             clear += [(at, pen.px(4), 1) for at in chart.to_screen(self._along).tolist()]
 

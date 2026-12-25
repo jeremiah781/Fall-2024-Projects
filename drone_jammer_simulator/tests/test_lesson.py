@@ -170,6 +170,32 @@ def test_every_card_keeps_inside_the_chart_and_clear_of_its_subject(theme, size,
     app.close()
 
 
+def test_the_card_stands_on_neither_the_drone_nor_the_mark_while_another_place_leaves_them_in_sight():
+    app = App(Simulation(seed=5), offscreen=True, size=(800, 600), text_size="Largest")
+    app.fly_lesson()
+    lesson, chart, sim = app.lesson, app.chart, app.sim
+    fly_to_card(app, 2)
+    app.draw()
+    plain, middle = lesson.card.height, chart.rect.center
+    sim.navigator.status = "lost"                           # with the aside the card is at its tallest: no place is far
+    pass_time(app, 0.2, draw=True)
+    assert lesson.card.height > plain
+    for _ in range(3):                                      # wherever the card goes, the drone comes in under its corner
+        card = lesson.card
+        sim.position[:] = chart.to_world((card.right - 8 if card.centerx < middle[0] else card.left + 8,
+                                          card.bottom - 8 if card.centery < middle[1] else card.top + 8))
+        pass_time(app, 0.2, draw=True)
+        assert not lesson.card.collidepoint(chart.to_screen(sim.position))
+    # A mark under the card, and the drone on the far side, where every other place is on it or near it.
+    card, above = lesson.card, lesson.card.centery < middle[1]
+    app.place_mark(chart.to_world((middle[0], card.bottom - 10 if above else card.top + 10)))
+    sim.position[:] = chart.to_world((middle[0] - 30, chart.rect.bottom - 45 if above else chart.rect.top + 45))
+    pass_time(app, 0.2, draw=True)
+    assert not lesson.card.collidepoint(chart.to_screen(app.session.mark))
+    assert not lesson.card.collidepoint(chart.to_screen(sim.position)) and chart.rect.contains(lesson.card)
+    app.close()
+
+
 def test_a_second_line_too_close_to_the_first_asks_for_another(app):
     app.fly_lesson()
     lesson = app.lesson
@@ -227,6 +253,23 @@ def test_the_limit_line_is_explained_once_and_holds_nothing_up(app):
     assert sim.navigator.status == "lost" and lesson.card.height == plain        # it is said once
 
 
+def test_the_closing_card_tells_the_score_of_the_flight_just_flown(app):
+    app.fly_lesson()
+    fly_to_card(app, OVER)
+    app.draw()
+    first = words(app)
+    assert f"{round(app.sim.hunt_score())} of 100" in first
+    press(app, pygame.K_i)                                  # the block view hides the card
+    press(app, pygame.K_z)                                  # and there the first hunt is flown again, with a better mark
+    fly_to_card(app, 3)
+    app.place_mark(app.sim.jammer)
+    pass_time(app, 0.1)
+    do(app, 4)
+    press(app, pygame.K_i)
+    assert app.lesson.shown(app) and words(app) != first
+    assert f"{round(app.sim.hunt_score())} of 100" in words(app) and "0 m from the jammer" in words(app)
+
+
 # -- with keys alone, and with a gamepad --------------------------------------------------
 def test_the_first_hunt_can_be_flown_with_keys_alone(app, monkeypatch):
     held = defaultdict(bool)
@@ -268,6 +311,20 @@ def test_escape_skips_the_first_hunt(newcomer):
     assert not app.lesson.running and app.lesson.seen and app.sim.number == after and "F1" in app._notice
 
 
+def test_a_mark_asked_for_with_the_pointer_on_the_card_goes_where_the_lines_cross(app):
+    def point_at_the_card():
+        app.draw()
+        app.handle(pygame.event.Event(pygame.MOUSEMOTION, pos=app.lesson.card.center, rel=(0, 0), buttons=(0, 0, 0)))
+    app.fly_lesson()
+    point_at_the_card()
+    press(app, pygame.K_x)
+    assert app.session.mark is None                         # not on the map under the card, where nobody would see it
+    fly_to_card(app, 3)
+    point_at_the_card()
+    press(app, pygame.K_x)
+    assert np.allclose(app.session.mark, crossing(ruled_lines(app), 1000.0)[0])
+
+
 def test_the_cards_say_how_with_a_gamepad_when_one_is_plugged_in(app, monkeypatch):
     if gamepad.controller is None:
         pytest.skip("this pygame has no controller support")
@@ -289,8 +346,8 @@ def test_the_cards_say_how_with_a_gamepad_when_one_is_plugged_in(app, monkeypatc
     push(pygame.CONTROLLER_BUTTON_X)
     do(app, 2)
     assert "crosshair" in words(app) and "press A" in words(app)
-    app.cursor = on_chart(app, crossing(ruled_lines(app), 1000.0)[0])
-    push(pygame.CONTROLLER_BUTTON_A)
+    push(pygame.CONTROLLER_BUTTON_A)                        # no crosshair on the map yet: the mark goes where the lines cross
+    assert np.allclose(app.session.mark, crossing(ruled_lines(app), 1000.0)[0])
     assert lesson.step == 4 and "Y on the gamepad" in words(app)
     push(pygame.CONTROLLER_BUTTON_Y)
     assert lesson.step == OVER
@@ -482,6 +539,17 @@ def test_the_settings_stand_still_while_it_runs(newcomer):
     assert ("game", "Free flight") in places(app)           # the way out stays open
     click(app, places(app)[("theme", "Night")].center)      # and the chart is still the user's
     assert app.theme.name == "Night" and app.lesson.shown(app)
+
+
+def test_a_slider_held_when_the_first_hunt_begins_does_not_change_its_settings(app):
+    app.tab = "Setup"
+    rect = places(app)["Jammer power"]
+    app.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=rect.center))
+    app.draw()
+    press(app, pygame.K_F1)
+    app.handle(pygame.event.Event(pygame.MOUSEMOTION, pos=rect.midright, rel=(40, 0), buttons=(1, 0, 0)))
+    app.draw()
+    assert app.lesson.running and app.sim.preset == "Easy" and app.sim.config.radio.jammer_eirp_dbm == 0
 
 
 def test_a_saved_flight_can_be_watched_in_the_middle_of_it(newcomer):

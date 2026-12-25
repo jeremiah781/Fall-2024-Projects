@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import csv
 import time
-from dataclasses import astuple, dataclass, fields
+from dataclasses import MISSING, astuple, dataclass, fields
 from pathlib import Path
 
 from ..flight import SUFFIX, Flight, replace_file
@@ -42,7 +42,7 @@ class Record:
                 for row in csv.DictReader(file):
                     try:        # a line from before a column was added keeps what that column is by default
                         self.entries.append(Entry(**{f.name: _convert(f.type, row[f.name]) for f in fields(Entry)
-                                                     if row.get(f.name) is not None}))
+                                                     if not _left_out(row.get(f.name), f)}))
                     except (KeyError, TypeError, ValueError):
                         continue        # a line someone edited by hand
         except OSError:
@@ -116,6 +116,14 @@ class Record:
         """The recording that belongs to an entry, if it is still there."""
         path = self.folder / Path(entry.file).name if entry.file else None
         return path if path and path.is_file() else None
+
+
+def _left_out(cell, column) -> bool:
+    """Is this the cell of a line written before its column was added?
+
+    Such a line is short, and a spreadsheet program that saves the table pads it with an empty cell.
+    """
+    return cell is None or (cell == "" and column.default is not MISSING)
 
 
 def _convert(kind: str, text: str):

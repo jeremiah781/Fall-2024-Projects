@@ -175,7 +175,8 @@ def rose(pen: Pen, target, center, color, halo, radius=86):
                                          (middle + 5 * pen.scale * f, middle - r)])
     pen.stamp(target, pen.symbol(("rose", color, halo, radius), size, paint), center)
     r = pen.px(radius) - pen.px(20)
-    for degrees in range(0, 360, 30):
+    every = 30 if r > 2 * pen.width("18", "tick") else 90       # a small rose in a small window has room for four figures
+    for degrees in range(0, 360, every):
         a = math.radians(90 - degrees)
         pen.text(target, str(degrees // 10), (center[0] + r * math.cos(a), center[1] - r * math.sin(a)),
                  "tick", color, "center", halo=halo)

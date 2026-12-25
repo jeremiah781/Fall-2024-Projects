@@ -53,6 +53,8 @@ class Ui:
     def control(self, name, rect, target=None):
         """Common behaviour.  Returns ``(hovering, clicked)``."""
         if self.locked:
+            if self.active == name:         # held when its form was locked: let go, or a slider keeps acting
+                self.active = None
             return False, False
         self._order.append(name)
         over = rect.collidepoint(self.mouse) and self.active in (None, name)
@@ -142,7 +144,9 @@ class Ui:
         theme, pen = self.theme, self.pen
         left, right, y = rect.x + pen.px(6), rect.right - pen.px(6), rect.centery + pen.px(3)
         new = None
-        if self.active == name:
+        if self.locked:
+            pass                    # not even if it was held, or had the keyboard, when it was locked
+        elif self.active == name:
             unit = min(max((self.mouse[0] - left) / (right - left), 0), 1)
             new = low + round(unit * (high - low) / step) * step
         elif self.focus == name and self.key in ("left", "right"):

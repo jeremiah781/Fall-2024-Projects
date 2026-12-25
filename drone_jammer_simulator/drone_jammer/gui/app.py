@@ -405,7 +405,9 @@ class App:
 
     @property
     def is_daily(self) -> bool:
-        return self._home.hunt and self._home.sim.number == daily_number() and not self.watching
+        """Today's hunt is being flown.  With a wingman the same map is easier, so it is a mission like any other."""
+        home = self._home
+        return home.hunt and home.sim.number == daily_number() and home.sim.wing is None and not self.watching
 
     def _debrief(self) -> list[str]:
         """What a finished hunt can teach: where the points went, and how good the bearing lines were."""
@@ -433,20 +435,21 @@ class App:
             crossing = abs((log[-1][1] - log[-2][1] + math.pi / 2) % math.pi - math.pi / 2)
             (origin, angle, when, place), (other_origin, other_angle, other_when, other_place) = log[-2:]
             # Two drones rule a pair at one moment: if both heard the same transmitter, the crossing is a fix.
-            pair = when == other_when and np.array_equal(place, other_place)
-            where = fix(origin, angle, other_origin, other_angle, sim.config.world.size) if pair else None
+            pair = sim.wing is not None and when == other_when
+            heard_one = pair and np.array_equal(place, other_place)
+            where = fix(origin, angle, other_origin, other_angle, sim.config.world.size) if heard_one else None
             missed = sim.guess_error > CLOSE_ENOUGH
             if where is not None:
                 off = say_distance(float(np.linalg.norm(where - place)), unit)
                 lines.append(f"The last two bearing lines, ruled at the same moment, crossed {off} from the {thing}.")
-                if len(log) == 2 and missed:        # side by side, the two drones never cross at a wide angle
-                    lines.append("A second pair from another place crosses the first at a wide angle "
-                                 f"and pins the {thing} down.")
             else:
                 lines.append(f"The last two bearing lines passed {misses[-2]} and {misses[-1]} from the {thing}, "
                              f"crossing at {math.degrees(crossing):.0f}°.")
-                if math.degrees(crossing) < 40 and missed:
-                    lines.append(f"Lines that cross at a wide angle pin a {thing} down better: aim for 60° or more.")
+            if pair and missed and len(log) == 2:   # side by side, the two drones never cross at a wide angle
+                lines.append("A second pair from another place crosses the first at a wide angle "
+                             f"and pins the {thing} down.")
+            elif not pair and missed and math.degrees(crossing) < 40:
+                lines.append(f"Lines that cross at a wide angle pin a {thing} down better: aim for 60° or more.")
         # A fake that was believed moved the starting point of every line ruled meanwhile.
         fooled = [r.fix_error for r in self._home.recorder.readings if r.spoofed and r.gps != SPOOFED]
         if fooled:
@@ -466,12 +469,12 @@ class App:
     def set_drones(self, count: int) -> None:
         """One drone or two, from the start of this same mission."""
         if count > 1 and self.is_daily:
-            self.say("Today's hunt is flown alone, so that it is the same for everyone.", 6)
+            self.say("Today's hunt is flown alone, so it is the same for everyone.", 6)
             return
         self.close_flight()
         self.sim.config.world.drones = count
         self.new_mission(self.sim.number)
-        self.say("A wingman flies beside you. O rules a bearing line from each drone." if count > 1 else "You fly alone.", 6)
+        self.say("A wingman flies beside you. O rules a line from each drone." if count > 1 else "You fly alone.", 6)
 
     def _begin_mission(self) -> None:
         session = self.session
@@ -560,7 +563,7 @@ class App:
             where = fix(*lines[0][:2], *lines[1][:2], sim.config.world.size)
             session.fixes = [*session.fixes, where][-6:]        # as many pairs as the chart keeps lines
             if where is None:
-                self.say("No fix this time: the two lines do not cross at a clear angle on the chart.", 5)
+                self.say("No ring this time: the two lines do not cross clearly.", 5)
 
     def ruled_lines(self) -> list:
         """Every bearing line ruled in the user's own flight, oldest first, as ``(origin, angle, time)``.
@@ -873,8 +876,12 @@ class App:
         elif self.external:
             return
         elif meaning == "mark":
-            on_chart = self.cursor and self.chart.rect.collidepoint(self.cursor) and not self.chart.oblique
-            self.place_mark(self.chart.to_world(self.cursor) if on_chart else self.sim.navigator.estimate)
+            on_card = self.lesson.covers(self, self.cursor) or self.kept.covers(self, self.cursor)
+            if self.cursor and self.chart.rect.collidepoint(self.cursor) and not (self.chart.oblique or on_card):
+                self.place_mark(self.chart.to_world(self.cursor))
+            else:       # no crosshair on the map: where the lines cross, or else where the drone is
+                met = crossing(ruled_lines(self), self.sim.config.world.size)
+                self.place_mark(met[0] if met else self.sim.navigator.estimate)
         elif meaning == "bearing":
             self.draw_bearing()
         elif meaning == "report":
@@ -1011,7 +1018,8 @@ class App:
         elif key == pygame.K_b:
             self.set_hunt(not self._home.hunt)
         elif key == pygame.K_x:
-            if self.cursor and self.chart.rect.collidepoint(self.cursor):
+            on_card = self.lesson.covers(self, self.cursor) or self.kept.covers(self, self.cursor)
+            if self.cursor and self.chart.rect.collidepoint(self.cursor) and not on_card:
                 if not self.needs_the_map():
                     self.place_mark(self.chart.to_world(self.cursor))
             elif met := crossing(ruled_lines(self), self.sim.config.world.size):
@@ -1028,8 +1036,9 @@ class App:
             self.toggle_autopilot()
         elif self.watching:
             pass                        # the settings belong to the saved flight
-        elif self.lesson.running and key in (pygame.K_e, pygame.K_c, pygame.K_u, pygame.K_j):
-            self.say("The first hunt keeps its easy settings.")
+        elif (self.lesson.running or self.is_daily) and key in (pygame.K_e, pygame.K_c, pygame.K_u, pygame.K_j):
+            self.say("The first hunt keeps its easy settings." if self.lesson.running else
+                     "Today's hunt keeps the standard settings, the same for everyone.")
         elif key in (pygame.K_e, pygame.K_c, pygame.K_u):
             self.apply_preset({pygame.K_e: "Easy", pygame.K_c: "Challenging", pygame.K_u: "Custom"}[key])
         elif key == pygame.K_j:

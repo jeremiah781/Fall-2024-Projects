@@ -11,9 +11,9 @@ the drone's position in it is the drone's own estimate, which drifts once the
 jammer drowns GPS.  What is left is what the drone's instruments measure.  This
 hunter flies with ``direction_finder=True``, which adds the instrument the
 autopilot flies by in the window: an antenna that measures the bearing of the
-jammer and says how sure it is.  Six readings in ten are within 5 degrees of the
-truth; one in twenty, where the signal is weak or a wall is in the way, is more
-than 20 off.
+jammer and says how sure it is.  On flights that reach the jammer, six readings
+in ten are within 5 degrees of the truth and one in fifteen is more than 20 off;
+on the few that end in front of a wall, one in three is that far off.
 
 How it works.  A small network looks at eleven numbers: the cosine and sine of
 the measured bearing, how sure the antenna is, and how much room there is along
@@ -33,9 +33,12 @@ How good it is.  Of 200 missions it has never seen, with the usual battery and
 clock, it finds 197, half of them within 22 s.  The agent of ``train.py``, which
 is told where the jammer is, finds 183.  Where it never practised it does as
 well: 50 of 50 with the Challenging preset, 50 of 50 jammers that send a tone, 50
-of 50 that send noise, and both of two jammers in 49 of 50.  What it has learned
-is little more than to fly the heading nearest the bearing.  That rule, written
-by hand, found 996 of another 1,000 jammers and the hunter 994.
+of 50 that send noise, and both of two jammers in 49 of 50.  Only the first and
+the last are a real test: the antenna goes by how strong the jammer is, not by
+what it sends, so a tone or noise flight is the usual one, heading for heading,
+until GPS gives out near the jammer.  What it has learned is little more than to
+fly the heading nearest the bearing.  That rule, written by hand, found 996 of
+another 1,000 jammers and the hunter 994.
 
 Where it fails.  At a wall that stands squarely between the drone and the jammer.
 The bearing points through the wall, so the hunter slides along it to the spot in

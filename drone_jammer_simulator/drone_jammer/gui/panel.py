@@ -109,8 +109,10 @@ def headline(app, reading) -> tuple[str, str, bool]:
     off = say_distance(max(reading.fix_error, 1), unit)
     if reading.gps == SPOOFED and reading.spoofed:
         return title, f"GPS and the motion sensors disagree. Dead reckoning is {off} off.", alarm
-    if reading.gps == SPOOFED:      # it waits for GPS to keep step with the sensors for a while
-        return title, f"The fake is gone. The drone is making sure, still {off} off.", alarm
+    if reading.gps == SPOOFED:
+        # The receiver is back on the real satellites, and the drone waits for GPS to keep step
+        # with the sensors for a while.  The spoofer may well be sending still: nothing is said of it.
+        return title, f"GPS is real again. The drone is making sure, still {off} off.", alarm
     if reading.gps == LOST:
         return title, f"Dead reckoning puts the drone about {off} from where it really is.", alarm
     if reading.spoofed:     # the title is what the drone believes; this is the truth
@@ -391,10 +393,11 @@ class Panel:
         sim, chart = app.sim, app.chart
         world, radio = sim.config.world, sim.config.radio
         y, apart = rect.y, pen.px(10)       # the second is the space around a rule
-        if app.external or app.watching or app.lesson.running:
+        if app.external or app.watching or app.lesson.running or app.is_daily:
             words = "The mission is set by the environment. The chart is yours." if app.external else \
                 "These are the settings of the saved flight. The chart is yours." if app.watching else \
-                "The first hunt keeps its easy settings. Yours come back after it."
+                "The first hunt keeps its easy settings. Yours come back after it." if app.lesson.running else \
+                "Today's hunt keeps the standard settings. Yours come back after it."
             note = pen.text(target, pen.fit(words, "note", rect.width), (rect.x, y), "note", app.theme.quiet)
             y = note.bottom + pen.px(6)
         line = min(pen.px(35), (rect.bottom - y - 2 * apart) // 18)
@@ -411,17 +414,21 @@ class Panel:
                     app.set_hunt(picked == "Hunt")
                 return                      # everything below belongs to the last mission
             y += line
-        ui.locked = ui.locked or app.lesson.running
+        ui.locked = ui.locked or app.lesson.running or app.is_daily
         picked = ui.choice(target, "preset", self._row(target, rect, y, "Difficulty"), tuple(PRESETS), sim.preset)
         if picked:
             app.apply_preset(picked)
         y += line
-        space = self._row(target, rect, y, "Drones")        # the right half of this row is kept free
+        space = self._row(target, rect, y, "Drones")
         half = space.width // 2
         picked = ui.choice(target, "drones", pygame.Rect(space.x, y, half - pen.px(16), space.height), (1, 2), world.drones)
         if picked and picked != world.drones:
             app.set_drones(picked)
             return
+        checks = ui.tick_box(target, "spoof check", pygame.Rect(space.x + half, y, half, space.height), "Checks its GPS",
+                             radio.spoof_check)
+        if checks != radio.spoof_check:
+            app.set_spoof_check(checks)
         y += line
         value = self._slide(target, rect, y, "Drone speed", world.speed, 5, 40, 1, f"{world.speed:.0f} m/s")
         if value is not None:
@@ -439,7 +446,8 @@ class Panel:
                                      f"{clock_text(world.mission_time_limit)} minutes", world.use_time)
         y = self._rule(target, rect, y + line, apart)
 
-        space = self._row(target, rect, y, "Jammers")
+        thing = chart.words.thing.capitalize()      # these rows are named after what is out there
+        space = self._row(target, rect, y, f"{thing}s")
         picked = ui.choice(target, "jammers", pygame.Rect(space.x, y, half - pen.px(16), space.height), (1, 2, 3), world.jammers)
         if picked and picked != world.jammers:
             app.set_jammers(picked)
@@ -449,7 +457,7 @@ class Panel:
         if moving != (world.jammer_speed > 0):
             world.jammer_speed = JAMMER_PACE if moving else 0.0
         y += line
-        value = self._slide(target, rect, y, "Jammer power", radio.jammer_eirp_dbm, -15, 25, 1,
+        value = self._slide(target, rect, y, f"{thing} power", radio.jammer_eirp_dbm, -15, 25, 1,
                             f"{transmitted_dbm(radio):+.0f} dBm")     # what it really sends: a spoofer far less
         if value is not None:
             radio.jammer_eirp_dbm = value
