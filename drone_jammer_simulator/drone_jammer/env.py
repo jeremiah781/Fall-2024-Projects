@@ -40,7 +40,7 @@ class DroneJammerEnv(gym.Env):
     estimate and the jammer position is zero, so the agent has to use the radio.
 
     ``spectrogram=False`` leaves the radio picture out: 16 numbers remain, and a step
-    takes less than half the time.  With several jammers, the one in the observation
+    takes a third of the time.  With several jammers, the one in the observation
     is the closest that is still sending.
 
     **Episode end** ``terminated`` when every jammer is reached or the battery is

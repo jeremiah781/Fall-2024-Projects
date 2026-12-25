@@ -38,6 +38,25 @@ The first time, four short notes explain the chart. The autopilot flies until yo
 
 The window draws as many frames a second as your screen shows, or 120 if it cannot tell; Setup offers 30, 60 and 120. It remembers its size, your settings and every mission you finish. All of it is in `~/.drone_jammer`; set `DRONE_JAMMER_HOME` to use another folder.
 
+## Run it without installing Python
+
+The window also comes as an app for Linux, Windows and Macs with Apple silicon. The builds appear in two places:
+
+- on the [releases page](https://github.com/jeremiah781/Fall-2024-Projects/releases), each time a tag such as `drone-jammer-v1.0.0` is pushed;
+- under *Artifacts* at the bottom of every run of the [Drone and jammer workflow](https://github.com/jeremiah781/Fall-2024-Projects/actions/workflows/drone-jammer.yml), for 14 days. GitHub asks you to sign in for these.
+
+| System | File | After unpacking |
+| --- | --- | --- |
+| Linux | `Drone-and-jammer-linux-x86_64.tar.gz` | run the file `Drone and jammer` in the folder of that name |
+| Windows | `Drone-and-jammer-windows-x86_64.zip` | open `Drone and jammer.exe` in the folder of that name |
+| macOS | `Drone-and-jammer-macos-arm64.zip` | open `Drone and jammer.app` |
+
+The apps are not signed. Windows asks before it starts one: choose *More info*, then *Run anyway*. macOS refuses the first time: open System Settings, go to *Privacy & Security* and choose *Open Anyway*.
+
+The app is the same window and takes the same options. It keeps its settings and flights in the same `~/.drone_jammer`. So far only the Linux app has been started; the Windows and macOS apps are untested. [packaging/README.md](packaging/README.md) says how to build one yourself.
+
+**Automatic tests**: every push and pull request that touches this folder runs Ruff and the tests on GitHub, on Linux, Windows and macOS with Python 3.10, 3.13 and 3.14, and builds the three apps. The steps are in `.github/workflows/drone-jammer.yml` at the top of the repository.
+
 ## Hunt
 
 Press `B` and the jammer disappears from the chart, which now fills in only where you have flown.
@@ -102,13 +121,13 @@ observation, reward, terminated, truncated, info = env.step(env.action_space.sam
 
 The seed of an episode is its mission number, so `env.reset(seed=48213)` and mission 48213 in the window are the same map. `env.unwrapped.save_flight("agent")` writes the episode to `agent.flight`.
 
-### An agent in about a minute
+### An agent in under a minute
 
 ```bash
 python examples/train.py
 ```
 
-This trains a small network with the simplest policy gradient, using nothing but NumPy, and then opens the window to show it flying. Training takes about 45 seconds. The agent then finds roughly nine jammers in ten on maps it has never seen; now and then it gets stuck: it keeps pressing its favourite heading against a wall, because its short practice flights rarely meet one. Drawing headings by chance instead of always taking the likeliest, or practising on longer flights, are two ways out worth trying. Then race it:
+This trains a small network with the simplest policy gradient, using nothing but NumPy, and then opens the window to show it flying. Training takes about a quarter of a minute. The agent then finds roughly nine jammers in ten on maps it has never seen; now and then it gets stuck: it keeps pressing its favourite heading against a wall, because its short practice flights rarely meet one. Drawing headings by chance instead of always taking the likeliest, or practising on longer flights, are two ways out worth trying. Then race it:
 
 ```bash
 python examples/train.py --mission 1259
@@ -124,7 +143,7 @@ python -m drone_jammer --mission 1259 --compare examples/agent-1259.flight
 
 **Observation**: 4510 numbers. The first 4494 are the telemetry-band spectrogram, 107 frequencies × 42 moments, scaled to [-4, 4] against fixed levels, so a stronger jammer looks stronger. Then drone x, y; jammer x, y; velocity x, y; battery; time left; and the free distance along each of the 8 headings.
 
-`reveal_state=False` replaces the true drone position with the drone's own estimate and blanks the jammer position. That is the interesting problem: with the default, two subtractions solve it.
+`reveal_state=False` replaces the true drone position with the drone's own estimate and blanks the jammer position. That is the interesting problem: with the default, two subtractions solve it. `examples/hunt_by_radio.py` tries it.
 
 `spectrogram=False` leaves the radio picture out: 16 numbers remain and a step takes a third of the time, which suits agents that are told where the jammer is. `jammers=2` or `3` hides several, and `jammer_speed=3.0` sets them wandering; the jammer in the observation is then the nearest that is still sending.
 
@@ -135,6 +154,44 @@ python -m drone_jammer --mission 1259 --compare examples/agent-1259.flight
 **`info`**: `drone_pos`, `jammer_pos`, `distance`, `cn0`, `jam_to_signal`, `snr` (telemetry), `gps`, `fix_error`, `bit_errors`, `energy`, `time`, `event`, `intrinsic_reward` (a novelty bonus) and, on the last step, `mission`. `jam_to_signal` is in dB over the GPS signal; the zero of the chart is about 34 on that scale (35 for noise, 32 for a tone).
 
 `render_mode="human"` opens the same window on the agent's flight; `"rgb_array"` returns the picture.
+
+### Training on several cores
+
+```bash
+python examples/train.py --cores 4
+```
+
+`--cores` flies the practice missions of a round in that many processes. The agent that comes out is the same for any number of cores, bit for bit, because the dice of a round are thrown before its missions are shared out. Measured on a four-core machine that other people were using: about 4 rounds a second on one core (3.3 to 4.4), 7 on two (6.5 to 7.1) and 10 on four (9.9 to 12.2), plus under a second to start the processes. The usual 45 rounds take 12 to 16 s on one core, 8 s on two and 5 s on four. Practice no longer computes the radio picture, which this agent never looks at; that alone made it three times as fast.
+
+### An agent that hunts by radio
+
+```bash
+python examples/hunt_by_radio.py
+```
+
+This one flies with `reveal_state=False`: no jammer position, only what the radio hears. It is not a learned policy. A tracker written by hand scores every place on a grid by how well a jammer there would explain the loudness heard so far, and the drone flies to the best place. Six numbers are learned, in thirty practice flights that take ten seconds: how loud the jammer is at a given distance, how fast that falls, by how much and for how long a reading can be off, and how near the start a jammer can be. The reward teaches them: it says how many metres closer each step brought the drone, which gives the distance at every reading. After practice the hunter is given the observation and nothing else. The whole command takes about a minute on one core; `--cores 4` shares out the practice and the trial.
+
+On missions that none of the three had seen:
+
+| | With the battery, good for 1,000 m | `--no-battery`: only the 300 s clock |
+| --- | --- | --- |
+| Hunter by radio | 46 of 200 (23 %), half of them within 40 s | 71 of 80 (89 %), half within 107 s |
+| Flying at random | 0 of 200 | 0 of 80 |
+| Agent of `train.py`, told where the jammer is | 183 of 200 (92 %), half within 22 s | 75 of 80 (94 %), half within 22 s |
+
+Loudness is a poor compass: ground and buildings put a reading off by about 4 dB for a hundred metres at a time, and halving the distance adds only 7 dB. Far from the jammer the hunter knows roughly how far away it is but not on which side, and the battery seldom forgives a wrong first guess. The command itself tries 40 missions and finds 5 of them, or 34 with `--no-battery`; a share measured on 40 is good to about 7 points either way, and `--missions 200` gives a steadier figure. A network trained by REINFORCE on the slope of the loudness found 0 and 1 of 40 jammers in two attempts of two minutes each, which is why the tracker is written by hand. A jammer that sends a tone is not heard at all, and the other presets have not been tried.
+
+```bash
+python examples/hunt_by_radio.py --no-battery --cores 4
+```
+
+```bash
+python examples/hunt_by_radio.py --mission 10011
+```
+
+```bash
+python -m drone_jammer --mission 10011 --compare examples/hunter-10011.flight
+```
 
 ### Coming from the old script
 
@@ -174,6 +231,7 @@ Two things are exaggerated for the sake of the game: rain and fog weaken the sig
 | `drone_jammer/flight.py` | saved flights |
 | `drone_jammer/gui/` | the window |
 | `examples/train.py` | an agent that learns |
+| `examples/hunt_by_radio.py` | an agent that finds the jammer by radio alone |
 | `tests/` | `pip install -e ".[test]"`, then `pytest` |
 
 [IMPROVEMENTS.md](IMPROVEMENTS.md) lists what was wrong with the original script and what replaced it.

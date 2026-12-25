@@ -1,8 +1,9 @@
 """Teach a small agent to find the jammer, then watch it fly.
 
-    python examples/train.py                     learn for about a minute, then open the window
+    python examples/train.py                     learn for a quarter of a minute, then open the window
     python examples/train.py --watch             open the window on the agent trained last
     python examples/train.py --mission 48213     let it fly this mission and save the flight
+    python examples/train.py --cores 4           practise in four processes at once
 
 It needs nothing beyond what the simulator needs.  The method is REINFORCE, the
 simplest policy gradient there is: fly some missions, then make the actions that
@@ -11,6 +12,8 @@ went better than usual more likely, and the others less.
 from __future__ import annotations
 
 import argparse
+import functools
+import multiprocessing
 import time
 from pathlib import Path
 
@@ -20,6 +23,7 @@ from drone_jammer import DroneJammerEnv
 
 HERE = Path(__file__).resolve().parent
 STATE = 16          # the last 16 numbers of an observation, see the docstring of DroneJammerEnv
+PRACTICE = 60       # steps of a practice mission: its first six seconds
 FEATURES, HIDDEN, ACTIONS = 12, 32, 8
 
 
@@ -96,39 +100,65 @@ def fly(env, seed: int, choose):
     return np.array(seen), np.array(done), np.array(earned), info
 
 
-def train(rounds: int, missions: int = 10, foresight: float = 0.9, seed: int = 0) -> Policy:
+@functools.cache
+def practice_env(steps: int) -> DroneJammerEnv:
+    """Where practice missions are flown.  Every process makes its own, once.
+
+    This agent never looks at the radio picture, and without it a step takes a third of the time.
+    """
+    return DroneJammerEnv(max_episode_steps=steps, spectrogram=False)
+
+
+def practise(policy: Policy, seed: int, chances: np.ndarray, foresight: float):
+    """One practice mission, in whichever process is free.
+
+    ``chances`` are the dice, thrown before the round began: a number from 0 to 1 for
+    every step.  So the mission goes the same way wherever it is flown.  Returns what
+    was seen and done, what each action led to, the metres gained and the seconds flown.
+    """
+    env, dice = practice_env(len(chances)), iter(chances)
+
+    def explore(observation):
+        ladder = np.cumsum(policy.probabilities(features(observation))[0])
+        return int(np.searchsorted(ladder / ladder[-1], next(dice), side="right"))
+    x, actions, rewards, info = fly(env, seed, explore)
+    # In six seconds the agent never reaches the jammer: all it learns from is getting closer.
+    value, returns = 0.0, np.empty(len(rewards))
+    for i in range(len(rewards) - 1, -1, -1):
+        value = returns[i] = rewards[i] + foresight * value
+    return x, actions, returns, env.sim.start_distance - info["distance"], info["time"]
+
+
+def train(rounds: int, missions: int = 10, foresight: float = 0.9, seed: int = 0, cores: int = 1) -> Policy:
     """Practise on the first six seconds of many missions: that is enough to learn from.
 
     ``foresight`` is the discount: at 0.9 an action answers for about the next ten steps.
+    ``cores`` processes share the missions of a round.  The agent that comes out is the
+    same for any number of them, because all the dice are thrown here.
     """
-    env, rng, policy = DroneJammerEnv(max_episode_steps=60), np.random.default_rng(seed), Policy(seed)
-
-    def explore(observation):
-        return int(rng.choice(ACTIONS, p=policy.probabilities(features(observation))[0]))
+    rng, policy = np.random.default_rng(seed), Policy(seed)
+    # Started afresh on every system, as Windows and macOS do, so that it works the same on all three.
+    pool = multiprocessing.get_context("spawn").Pool(cores) if cores > 1 else None
     start = time.perf_counter()
-    for k in range(rounds):
-        batch, closer, seconds = [], 0.0, 0.0
-        for _ in range(missions):
-            x, actions, rewards, info = fly(env, int(rng.integers(2 ** 31)), explore)
-            closer += env.sim.start_distance - info["distance"]
-            seconds += info["time"]
-            # In six seconds the agent never reaches the jammer: all it learns from is getting closer.
-            value, returns = 0.0, np.empty(len(rewards))
-            for i in range(len(rewards) - 1, -1, -1):
-                value = returns[i] = rewards[i] + foresight * value
-            batch.append((x, actions, returns))
-        x, actions, returns = (np.concatenate(part) for part in zip(*batch))
-        policy.learn(x, actions, (returns - returns.mean()) / (returns.std() + 1e-6))
-        if (k + 1) % 5 == 0 or k == 0:
-            print(f"round {k + 1:3d} of {rounds}   nears the jammer at {closer / seconds:5.1f} m/s   "
-                  f"{time.perf_counter() - start:4.0f} s")
-    env.close()
+    try:
+        for k in range(rounds):
+            jobs = [(policy, int(rng.integers(2 ** 31)), rng.random(PRACTICE), foresight) for _ in range(missions)]
+            flown = pool.starmap(practise, jobs) if pool else [practise(*job) for job in jobs]
+            x, actions, returns, closer, seconds = zip(*flown)
+            x, actions, returns = np.concatenate(x), np.concatenate(actions), np.concatenate(returns)
+            policy.learn(x, actions, (returns - returns.mean()) / (returns.std() + 1e-6))
+            if (k + 1) % 5 == 0 or k == 0:
+                print(f"round {k + 1:3d} of {rounds}   nears the jammer at {sum(closer) / sum(seconds):5.1f} m/s   "
+                      f"{time.perf_counter() - start:4.0f} s")
+    finally:
+        if pool:
+            pool.terminate()
     return policy
 
 
 def success(choose, missions: int = 20) -> float:
     """Share of missions it has never seen in which the jammer is found within a minute."""
-    env = DroneJammerEnv(max_episode_steps=600)
+    env = DroneJammerEnv(max_episode_steps=600, spectrogram=False)
     ends = [fly(env, 10_000 + k, choose)[3]["mission"]["outcome"] for k in range(missions)]
     env.close()
     return ends.count("captured") / missions
@@ -150,23 +180,31 @@ def watch(policy: Policy) -> None:
         seed += 1
 
 
-def main() -> None:
+def parse(arguments=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--rounds", type=int, default=45, help="of ten short missions each (default 45)")
+    parser.add_argument("--cores", type=int, default=1, help="processes that fly the practice missions (default 1)")
     parser.add_argument("--watch", action="store_true", help="watch the agent trained last")
     parser.add_argument("--mission", type=int, help="fly this mission with the agent trained last and save it")
     parser.add_argument("--no-window", action="store_true", help="stop after training")
     parser.add_argument("--agent", type=Path, default=HERE / "agent.npz", help="where the agent is kept")
-    options = parser.parse_args()
+    options = parser.parse_args(arguments)
     if options.mission is not None and not 0 <= options.mission <= 999_999_999:
         parser.error("--mission must be from 0 to 999999999")
+    if options.cores < 1:
+        parser.error("--cores must be at least 1")
+    if (options.watch or options.mission is not None) and not options.agent.exists():
+        parser.error(f"{options.agent} does not exist yet. Train an agent first: python examples/train.py")
+    return options
+
+
+def main() -> None:
+    options = parse()
     if options.watch or options.mission is not None:
-        if not options.agent.exists():
-            parser.error(f"{options.agent} does not exist yet. Train an agent first: python examples/train.py")
         policy = Policy.load(options.agent)
     else:
-        options.agent.parent.mkdir(parents=True, exist_ok=True)    # before the minute of training, not after
-        policy = train(options.rounds)
+        options.agent.parent.mkdir(parents=True, exist_ok=True)    # before the training, not after
+        policy = train(options.rounds, cores=options.cores)
         policy.save(options.agent)
         rng = np.random.default_rng(1)
         print("\nTrying it on missions it has never seen ...")
@@ -174,7 +212,7 @@ def main() -> None:
               f"Flying at random finds {100 * success(lambda _: int(rng.integers(ACTIONS))):.0f} %.")
         print(f"The agent is in {options.agent}")
     if options.mission is not None:
-        env = DroneJammerEnv()
+        env = DroneJammerEnv(spectrogram=False)
         info = fly(env, options.mission, policy.best)[3]
         path = env.save_flight(options.agent.with_name(f"agent-{options.mission}"))
         print(f"Mission {options.mission}: {info['mission']['outcome']} after {info['time']:.0f} s. Fly against it with\n"
