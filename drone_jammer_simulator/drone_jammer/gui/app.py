@@ -24,6 +24,7 @@ from . import crash, preferences
 from .chart import Chart
 from .draw import Pen
 from .gamepad import Gamepad
+from .lesson import FIRST_HUNT, Lesson, crossing, ruled_lines
 from .panel import Panel, tabs_of
 from .preferences import TEXT_SIZES, data_folder
 from .receiver import ReceiverPanel
@@ -31,7 +32,7 @@ from .record import Record
 from .recorder import Recorder
 from .sound import Sounds
 from .theme import THEMES, get_theme
-from .tips import Kept, Tips
+from .tips import Kept
 from .ui import Ui
 from .units import say_distance, whole
 
@@ -174,7 +175,7 @@ class App:
         self.chart.unit = chosen.get("unit", "m")
         self.chart.animate = chosen.get("animate", True) and not bare
         self.chart.grid_step = chosen.get("grid_step", 0.0)
-        self.tips = Tips(live, chosen.get("tips_seen", False))
+        self.lesson = Lesson(live, chosen.get("tips_seen", False))      # the guided first hunt
         self.kept = Kept()          # word of a flight that a crash left behind
         self._saver = ThreadPoolExecutor(1, thread_name_prefix="autosave") if live else None
         self._saving, self._saved_at, self._crashed, self._look_again = None, 0.0, False, live
@@ -224,7 +225,7 @@ class App:
     @property
     def holding(self) -> bool:
         """A card on the chart is waiting for an answer, and the flight with it."""
-        return self.kept.shown(self) or self.tips.shown(self)
+        return self.kept.shown(self) or self.lesson.holds(self)
 
     # -- window -------------------------------------------------------------------
     @staticmethod
@@ -306,9 +307,11 @@ class App:
         self.close_flight()
         self._finish_mission()
         self._drop_autosave()
+        if self.lesson.running:         # its own mission again is the first hunt again; any other ends it
+            number = self.lesson.before_mission(self, number)
         number = self.sim.next_number() if number is None else number
-        if self._own_settings is not None and number != daily_number():
-            # Today's hunt had the settings everyone has; now the user's own are back.
+        if self._own_settings is not None and number != daily_number() and not self.lesson.running:
+            # Today's hunt and the first hunt had settings of their own; now the user's are back.
             preferences.restore_mission(self.sim, self._own_settings)
             self._own_settings = None
         self.sim.start(number)
@@ -317,8 +320,10 @@ class App:
     def fly_mission(self, number: int, hunt: bool | None = None) -> None:
         """Start mission ``number`` as the hunt or the free flight it was, if that is known."""
         self.close_flight()
-        if hunt is not None and hunt != self.session.hunt:
-            self.session.hunt, self.autopilot = hunt, not hunt
+        if hunt is not None:
+            self.lesson.game = hunt         # also after the first hunt, if this ends it
+            if hunt != self.session.hunt:
+                self.session.hunt, self.autopilot = hunt, not hunt
         self.new_mission(number)
 
     def fly_again(self) -> None:
@@ -345,6 +350,22 @@ class App:
         again = self.record is not None and self.record.flown(self.sim.number)
         self.say("Today's hunt again, for practice: the first try is the one that counts." if again else
                  "Today's hunt: the same jammer for everyone, with the standard settings.", 7)
+
+    def fly_lesson(self) -> None:
+        """The guided first hunt: one friendly map with the easy settings, whatever the user's own are."""
+        self.close_flight()
+        self.chart.oblique = False          # the cards point at things on the map
+        if self.compact:                    # where they wait; asked for, the whole window opens, as for a tab key
+            self._open_tab(self.tab)
+        self.lesson.begin(self)
+        if self._own_settings is None:
+            self._own_settings = preferences.mission_settings(self.sim)
+        self.sim.config.world.jammers, self.sim.config.world.jammer_speed = 1, 0.0
+        self.sim.config.radio.jammer_kind = "sweep"
+        self.sim.apply_preset("Easy")
+        self.retune()
+        self.session.hunt, self.autopilot = True, False
+        self.new_mission(FIRST_HUNT)
 
     def result_text(self) -> str:
         """The result of the flight on the chart in one line, to pass on."""
@@ -452,7 +473,7 @@ class App:
         """Start hunting, or stop.  Either way a new mission begins: this map has been seen."""
         self.close_flight()
         self.session.hunt, self.autopilot = on, not on
-        self._dismiss_tips()
+        self.lesson.game = on               # also after the first hunt, if this ends it
         self.new_mission()
         if on and self.rival:
             self.stop_comparing()
@@ -522,6 +543,8 @@ class App:
         session, sim = self._home, self._home.sim
         if self._saver is None or sim.status != FLYING or sim.time < 2 or (self._saving and not self._saving.done()):
             return
+        if self.lesson.running:     # the first hunt is practice: nothing of it is kept
+            return
         self._saved_at = self.now
         frozen = Flight.of(sim, session.recorder.readings,
                            "Autopilot" if session.by_autopilot > session.by_hand else "You", session.hunt, True).frozen()
@@ -558,12 +581,12 @@ class App:
             session.debrief = self._debrief()
         flight = Flight.of(sim, session.recorder.readings,
                            "Autopilot" if session.by_autopilot > session.by_hand else "You", session.hunt)
-        if self.record:     # a map flown before is practice: it sets no best
-            repeat = self.record.flown(sim.number)
+        if self.record:     # a map flown before is practice, and so is the first hunt: they set no best
+            repeat = self.lesson.running or self.record.flown(sim.number)
             self.previous_best = None if repeat else self.record.best(Record.group_of(flight.hunt, flight.pilot))
         if self.sounds:
             self.sounds.ended(flight.found)
-        if self.offscreen:
+        if self.offscreen or self.lesson.running:       # nor is the first hunt kept in the record
             return
         try:
             self.record.add(flight, sim.preset if sim.preset == session.preset else "Custom")
@@ -745,7 +768,7 @@ class App:
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             ui.mouse = ui.press = self.cursor = self._pressed_at = event.pos
             ui.focus = None
-            if self.tips.covers(self, event.pos) or self.kept.covers(self, event.pos):
+            if self.lesson.covers(self, event.pos) or self.kept.covers(self, event.pos):
                 pass                    # its buttons are controls like any other
             elif self.chart.rect.collidepoint(event.pos):
                 self._drag = "chart"
@@ -757,7 +780,8 @@ class App:
                 self._click_chart(event.pos)
             self._drag = None
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
-            if self.chart.rect.collidepoint(event.pos) and not self.external and not self.needs_the_map():
+            on_card = self.lesson.covers(self, event.pos) or self.kept.covers(self, event.pos)
+            if self.chart.rect.collidepoint(event.pos) and not (self.external or on_card or self.needs_the_map()):
                 self.place_mark(self.chart.to_world(event.pos))
         elif event.type == pygame.MOUSEWHEEL:
             self._wheel(event.y)
@@ -771,15 +795,9 @@ class App:
         elif self.pad is not None:
             self._press_pad(self.pad.handle(event))
 
-    def _dismiss_tips(self) -> None:
-        """The user got going, so the notes on the chart have done their work."""
-        if self.tips.shown(self):
-            self.tips.finish()
-
     def _click_chart(self, at) -> None:
         if not self.flying or self.needs_the_map():
             return
-        self._dismiss_tips()
         self.fly_to(self.chart.to_world(at), then=bool(self._modifiers() & pygame.KMOD_SHIFT))
 
     def _modifiers(self) -> int:
@@ -915,12 +933,12 @@ class App:
             self.ui.focus = None
         elif self.kept.shown(self):
             self.kept.dismiss()
-        elif self.tips.shown(self):
-            self.tips.finish()
         elif self.watching:
             self.close_flight()
         elif self.session.route:
             self.session.route = []
+        elif self.lesson.shown(self):
+            self.lesson.skip(self)
         elif self.fullscreen:
             self._toggle_fullscreen()
 
@@ -933,22 +951,25 @@ class App:
         elif key == pygame.K_b:
             self.set_hunt(not self._home.hunt)
         elif key == pygame.K_x:
-            if self.cursor and self.chart.rect.collidepoint(self.cursor) and not self.needs_the_map():
-                self.place_mark(self.chart.to_world(self.cursor))
+            if self.cursor and self.chart.rect.collidepoint(self.cursor):
+                if not self.needs_the_map():
+                    self.place_mark(self.chart.to_world(self.cursor))
+            elif met := crossing(ruled_lines(self), self.sim.config.world.size):
+                self.place_mark(met[0])     # without a pointer on the map: where the lines cross
         elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
             self.report()
         elif key == pygame.K_o:
             self.draw_bearing()
         elif key == pygame.K_v:
             self.toggle_mute()
-        elif key == pygame.K_F1:        # the notes are about the user's own map
-            self.close_flight()
-            self.chart.oblique = False
-            self.tips.start()
+        elif key == pygame.K_F1:
+            self.fly_lesson()
         elif key == pygame.K_p:
             self.toggle_autopilot()
         elif self.watching:
             pass                        # the settings belong to the saved flight
+        elif self.lesson.running and key in (pygame.K_e, pygame.K_c, pygame.K_u, pygame.K_j):
+            self.say("The first hunt keeps its easy settings.")
         elif key in (pygame.K_e, pygame.K_c, pygame.K_u):
             self.apply_preset({pygame.K_e: "Easy", pygame.K_c: "Challenging", pygame.K_u: "Custom"}[key])
         elif key == pygame.K_j:
@@ -987,7 +1008,6 @@ class App:
             self.autopilot = False
             self.say("You are flying. P hands back to the autopilot.")
         self.session.route = []
-        self._dismiss_tips()
 
     def steering(self) -> tuple[float, float] | None:
         """``(heading, throttle)`` from the keys held down or the gamepad, None without either."""
@@ -1021,6 +1041,7 @@ class App:
             self._watch_movie()
         if self.pad:
             self._move_crosshair(dt)
+        self.lesson.update(self)
         if self.paused or self.holding or not self.flying:
             self._before = None
             return
@@ -1130,7 +1151,8 @@ class App:
             seconds = moment.time if recorder.cursor is not None or not self.over else math.inf
             chart.rival = (*self.rival.place(seconds), self.rival_name())
         chart.crosshair = self._by_pad
-        on_card = self.tips.covers(self, self.cursor) or self.kept.covers(self, self.cursor)
+        chart.covered = [self.lesson.card] if self.lesson.shown(self) else []
+        on_card = self.lesson.covers(self, self.cursor) or self.kept.covers(self, self.cursor)
         cursor = self.cursor if not self._drag and not on_card else None
         chart.draw(target, moment, self.now, cursor)
         if self.column_rect:
@@ -1139,11 +1161,11 @@ class App:
             self.panel.draw_headline(target, self.top_rect, steady)
         self._draw_strip(target)
         if not self.bare:
-            self._draw_notice(target, moment)
-            if self.kept.shown(self):       # first things first: the notes wait
+            notice = self._draw_notice(target, moment)
+            if self.kept.shown(self):       # first things first: the lesson waits
                 self.kept.draw(target, self)
             else:
-                self.tips.draw(target, self, moment)
+                self.lesson.draw(target, self, moment, notice)
         self.ui.end_frame()
         self._touched = False
         self._times.append(time.perf_counter() - started)
@@ -1191,7 +1213,8 @@ class App:
             target.blit(self._strip, rect)
             ui.shown_now.extend(self._strip_controls)
 
-    def _draw_notice(self, target, moment) -> None:
+    def _draw_notice(self, target, moment) -> pygame.Rect | None:
+        """Short lines of news on the chart.  Returns where they stand, if there are any."""
         pen, theme, rect = self.pen, self.theme, self.chart.rect
         lines = []
         if self.paused and self.recorder.cursor is None:
@@ -1213,7 +1236,7 @@ class App:
             lines.append(f"{self.pacer.rate:.0f} of {self.frame_rate} frames a second, {busy:.1f} ms to draw each")
         lines = [pen.fit(line, "body", rect.width - pen.px(48)) for line in lines]
         if not lines:
-            return
+            return None
         # In the first corner where nothing important is.
         block = pygame.Rect(0, 0, max(pen.width(line, "body") for line in lines) + pen.px(24), pen.px(38) * len(lines))
         inner, symbols = rect.inflate(-pen.px(24), -pen.px(24)), self.chart.symbol_places(moment)
@@ -1229,6 +1252,7 @@ class App:
             pygame.draw.rect(target, theme.ink, tab, 1)
             pen.text(target, line, tab.center, "body", theme.ink, "center")
             y = tab.bottom + pen.px(6)
+        return block
 
     # -- running -----------------------------------------------------------------------------
     def run(self) -> None:
@@ -1312,7 +1336,8 @@ class App:
         chosen = {"theme": self.theme_key(), "unit": self.chart.unit, "animate": self.chart.animate,
                   "grid_step": self.chart.grid_step, "text_size": self.text_size, "tab": self.tab,
                   "frame_rate": self.frame_rate,
-                  "hunt": self._home.hunt, "tips_seen": self.tips.seen,
+                  "hunt": self.lesson.game if self.lesson.running else self._home.hunt,
+                  "tips_seen": self.lesson.seen,       # the name is from when four tips stood in its place
                   "volume": self.sounds.volume if self.sounds else 0.5,
                   "muted": self.sounds.muted if self.sounds else False}
         before = preferences.load()

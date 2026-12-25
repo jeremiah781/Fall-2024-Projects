@@ -79,6 +79,8 @@ def main(arguments=None) -> None:
               remember=not (options.preset or options.jammer or racing))
     if options.unit:
         app.chart.unit = options.unit
+    if flight or rival or options.daily or options.hunt or options.mission is not None:
+        app.lesson.put_off()        # the guided first hunt can wait: this start was for something else
     if options.daily:
         app.fly_daily()
     if flight:

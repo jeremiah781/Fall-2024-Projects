@@ -19,7 +19,7 @@ from tests.test_gui import click, pass_time, places, press
 
 @pytest.fixture
 def app(home):
-    """A real window, so that missions are recorded; the tips are out of the way."""
+    """A real window, so that missions are recorded; the first hunt is out of the way."""
     home.mkdir()
     (home / "preferences.json").write_text(json.dumps({"tips_seen": True}))
     app = App(Simulation(seed=5), size=(1280, 800))
@@ -300,7 +300,7 @@ def test_a_gif_ends_with_the_result(tmp_path):
 # -- comfort ------------------------------------------------------------------------
 def test_the_window_remembers(home):
     app = App(Simulation(seed=5), size=(1000, 700), remember=True)
-    app.tips.finish()
+    app.lesson.finish()
     app.tab, app.text_size = "Setup", "Large"
     app.set_hunt(True)
     app.sim.config.radio.jammer_eirp_dbm, app.sim.config.world.use_time = 9.0, False
@@ -311,7 +311,7 @@ def test_the_window_remembers(home):
     app = App(Simulation(seed=6), remember=True)
     assert (app.tab, app.text_size, app.session.hunt, app.window.get_size()) == ("Setup", "Large", True, (900, 640))
     assert app.sim.config.radio.jammer_eirp_dbm == 9 and not app.sim.config.world.use_time
-    assert app.sim.weather.now["fog_density"] == 1 and not app.sim.weather.automatic and not app.tips.active
+    assert app.sim.weather.now["fog_density"] == 1 and not app.sim.weather.automatic and not app.lesson.running
     app.close()
     app = App(Simulation(seed=6))                           # somebody else's mission is not to be changed
     assert app.sim.config.radio.jammer_eirp_dbm == 3
@@ -340,25 +340,6 @@ def test_large_text_fits(home, size, text):
         spots = [rect for name, rect in places(app).items() if app.column_rect.colliderect(rect)]
         assert app.column_rect.inflate(8, 8).contains(spots[0].unionall(spots)), tab
         app.panel.legend_page = "Keys"
-    app.close()
-
-
-def test_the_tips_are_shown_once(home):
-    app = App(Simulation(seed=5), size=(1280, 800))
-    assert app.tips.active
-    pass_time(app, 1, draw=True)
-    assert app.sim.time == 0                                # the flight waits for the reader
-    for _ in range(3):
-        click(app, places(app)["tip next"].center)
-    assert app.session.route == []                          # those clicks were not for the map
-    click(app, places(app)["tip next"].center)
-    assert not app.tips.active and app.session.hunt
-    app._save_preferences()
-    app.close()
-    app = App(Simulation(seed=5), size=(1280, 800))
-    assert not app.tips.active
-    press(app, pygame.K_F1)
-    assert app.tips.active
     app.close()
 
 
@@ -463,7 +444,7 @@ def test_an_environment_window_stays_an_environment_window():
     app = env._app
     app.tab = "Record"
     env.step(0)
-    assert app.tab == "Receiver" and app.sounds is None and app.pad is None and not app.tips.active
+    assert app.tab == "Receiver" and app.sounds is None and app.pad is None and not app.lesson.running
     jammer = env.sim.jammer.copy()
     for key in (pygame.K_b, pygame.K_n, pygame.K_z, pygame.K_o, pygame.K_RETURN, pygame.K_F1):
         pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=key, mod=0))
@@ -580,38 +561,6 @@ def test_a_watched_flight_shows_the_ground_it_flew_over(app, tmp_path):
     app.open_flight(nameless)
     press(app, pygame.K_z)
     assert app.watching and "no mission number" in app._notice
-
-
-def test_the_notes_never_hold_a_flight_unseen(home):
-    app = App(Simulation(seed=5), size=(1280, 800))
-    press(app, pygame.K_i)
-    pass_time(app, 1, draw=True)
-    assert app.tips.active and app.sim.time > 0.9       # the block view hides them, so the flight goes on
-    press(app, pygame.K_F1)
-    assert not app.chart.oblique and app.tips.shown(app)
-    app.set_hunt(True)
-    number = app.sim.number
-    press(app, pygame.K_F1)
-    app.draw()
-    assert "tip skip" in places(app) and app.tips._point(app, "limit", app.recorder.reading) is None
-    for _ in range(3):
-        click(app, places(app)["tip next"].center)
-    assert "tip skip" not in places(app)
-    click(app, places(app)["tip next"].center)
-    assert not app.tips.active and app.sim.number == number
-    app.close()
-
-
-def test_a_compact_first_start_keeps_the_notes_for_later(home):
-    app = App(Simulation(seed=5), size=(900, 1060), compact=True)
-    pass_time(app, 1, draw=True)
-    click(app, app.chart.rect.center)
-    assert app.sim.time > 0.9 and not app.tips.seen
-    app._save_preferences()
-    app.close()
-    app = App(Simulation(seed=5), size=(1280, 800))
-    assert app.tips.shown(app)
-    app.close()
 
 
 def test_the_block_view_says_why_a_click_does_nothing(app):
@@ -778,7 +727,7 @@ def test_a_crash_keeps_the_flight_and_writes_a_report(app, home, monkeypatch, ca
     again = App(Simulation(seed=6), size=(1280, 800))
     entry = again.record.entries[-1]
     assert (entry.mission, entry.outcome) == (number, "cut short") and not list((home / "autosave").iterdir())
-    assert again.kept.shown(again) and not again.tips.shown(again)
+    assert again.kept.shown(again) and not again.lesson.shown(again)
     pass_time(again, 1, draw=True)
     assert again.sim.time == 0                          # the card waits for an answer
     click(again, places(again)["kept watch"].center)

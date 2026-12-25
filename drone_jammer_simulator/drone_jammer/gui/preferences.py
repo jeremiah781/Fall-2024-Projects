@@ -92,7 +92,9 @@ def restore_mission(sim: Simulation, chosen: dict) -> None:
     if chosen.get("jammer_kind") in JAMMER_KINDS:
         sim.config.radio.jammer_kind = chosen["jammer_kind"]
     sky = chosen.get("weather")
-    if isinstance(sky, dict) and all(is_number(sky.get(name)) for name in WEATHER_PARAMS):
+    if sky is None:
+        sim.weather.automatic = True        # the forecast decides
+    elif isinstance(sky, dict) and all(is_number(sky.get(name)) for name in WEATHER_PARAMS):
         for name in WEATHER_PARAMS:
             sim.weather.set_target(name, sky[name])
     sim.link.retune()

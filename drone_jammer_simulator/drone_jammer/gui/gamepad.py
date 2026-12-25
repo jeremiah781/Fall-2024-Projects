@@ -47,6 +47,10 @@ class Gamepad:
             return BUTTONS.get(event.button)
         return None
 
+    @property
+    def connected(self) -> bool:
+        return self._pad is not None and self._pad.attached()
+
     def stick(self) -> tuple[float, float] | None:
         """``(heading, throttle)`` of the left stick or the direction pad, None when let go."""
         if self._pad is None or not self._pad.attached():

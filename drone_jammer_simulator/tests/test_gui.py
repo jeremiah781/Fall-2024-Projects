@@ -104,7 +104,7 @@ def test_arrow_up_goes_up_the_screen(monkeypatch):
 
 def test_mission_end_is_logged_once_and_n_starts_another(home):
     app = App(Simulation(seed=5), size=(1280, 800))
-    app.tips.finish()
+    app.lesson.finish()
     app.speed = 4.0
     pass_time(app, 20)
     assert app.sim.status == CAPTURED
@@ -416,7 +416,7 @@ def test_tab_keys_leave_compact_mode():
 def test_a_log_that_cannot_be_written_is_only_a_notice(home):
     (home / "record.csv").mkdir(parents=True)
     app = App(Simulation(seed=5), size=(900, 600))
-    app.tips.finish()
+    app.lesson.finish()
     app.speed = 4.0
     pass_time(app, 20)
     assert app.sim.status == CAPTURED and "not logged" in app._notice

@@ -70,6 +70,7 @@ class Chart:
         self.route, self.bearings, self.mark = [], [], None     # what the pilot has drawn
         self.rival = None               # (path, position, name) of a flight to compare with
         self.crosshair = False          # the cursor is moved with a gamepad, so it has to be shown
+        self.covered: list = []         # rectangles of the window under a card: no lettering goes there
         self._onto = None           # (area, view) while painting something other than the window
         self._random = np.random.default_rng(1)
         self._clock, self._running, self._blown = None, 0.0, np.zeros(2)    # drift of the weather
@@ -427,7 +428,7 @@ class Chart:
         pen, room, chosen = self.pen, self.rect.inflate(-self.pen.px(40), -self.pen.px(40)), []
         drone = self.to_screen(reading.position)
         busy = [(drone, pen.px(190))]
-        boxes = [self._box(rect).inflate(pen.px(22), pen.px(22)) for rect in reading.obstacles]
+        boxes = [self._box(rect).inflate(pen.px(22), pen.px(22)) for rect in reading.obstacles] + self.covered
         masts = []
         for k in self.visible_jammers(reading):
             foot = self.to_screen(reading.jammers[k])

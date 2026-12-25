@@ -33,7 +33,7 @@ MISSION_KEYS = (            # an environment keeps these to itself
     (",  .", "Slower, faster"),
     ("E  C  U", "Easy, Challenging, Custom"),
     ("J", "Next jammer waveform"),
-    ("V  F1", "Sound, show the tips"),
+    ("V  F1", "Sound, the first hunt again"),
     ("Ctrl+S  Ctrl+G", "Save the flight, make a GIF"),
     ("Ctrl+C", "Copy the result to pass on"),
 )
@@ -131,7 +131,8 @@ class Panel:
             self.app.receiver.unit = self.app.chart.unit
             self.app.receiver.draw(target, body, frame, reading, self.app.cursor)
         elif tab == "Weather":
-            self.app.ui.locked = self.app.external or self.app.watching or self.app.recorder.cursor is not None
+            self.app.ui.locked = (self.app.external or self.app.watching or self.app.recorder.cursor is not None
+                                  or self.app.lesson.running)
             self._draw_weather(target, body, reading)
             self.app.ui.locked = False
         elif tab == "Setup":
@@ -303,6 +304,8 @@ class Panel:
             note = "Conditions at the end of the saved flight."
         elif app.external:
             note = "Set by the environment."
+        elif app.lesson.running:
+            note = "The first hunt has a calm, clear sky."
         y = row.bottom + pen.px(8)
         pen.text(target, pen.fit(note, "note", rect.width), (rect.x, y), "note", theme.quiet)
         y += pen.px(28)
@@ -357,9 +360,10 @@ class Panel:
         sim, chart = app.sim, app.chart
         world, radio = sim.config.world, sim.config.radio
         y, apart = rect.y, pen.px(10)       # the second is the space around a rule
-        if app.external or app.watching:
+        if app.external or app.watching or app.lesson.running:
             words = "The mission is set by the environment. The chart is yours." if app.external else \
-                "These are the settings of the saved flight. The chart is yours."
+                "These are the settings of the saved flight. The chart is yours." if app.watching else \
+                "The first hunt keeps its easy settings. Yours come back after it."
             note = pen.text(target, pen.fit(words, "note", rect.width), (rect.x, y), "note", app.theme.quiet)
             y = note.bottom + pen.px(6)
         line = min(pen.px(35), (rect.bottom - y - 2 * apart) // 18)
@@ -376,6 +380,7 @@ class Panel:
                     app.set_hunt(picked == "Hunt")
                 return                      # everything below belongs to the last mission
             y += line
+        ui.locked = ui.locked or app.lesson.running
         picked = ui.choice(target, "preset", self._row(target, rect, y, "Difficulty"), tuple(PRESETS), sim.preset)
         if picked:
             app.apply_preset(picked)
@@ -503,18 +508,29 @@ class Panel:
         if self.app.external:
             entries = entries[:-4]
         key_step, wide = pen.height("body") + 1, rect.width >= pen.px(640)
-        if wide and rect.height >= len(keys) * key_step:
+        spare = 0 if self.app.external else pen.px(38)      # for the button that flies the first hunt again
+        if wide and rect.height >= len(keys) * key_step + spare:
             half = rect.width * 47 // 100
             self._draw_symbols(target, pygame.Rect(rect.x, rect.y, half, rect.height), entries, 1)
-            self._draw_keys(target, pygame.Rect(rect.x + half, rect.y, rect.width - half, rect.height), keys)
+            self._draw_keys(target, pygame.Rect(rect.x + half, rect.y, rect.width - half, rect.height - spare), keys)
+            self._offer_lesson(target, "bottomleft", (rect.x + half, rect.bottom))
             return
         row = pygame.Rect(rect.x, rect.y, min(rect.width, pen.px(300)), pen.px(30))
         self.legend_page = ui.choice(target, "page", row, ("Symbols", "Keys"), self.legend_page) or self.legend_page
+        self._offer_lesson(target, "topright", (rect.right, row.y))
         below = pygame.Rect(rect.x, row.bottom + pen.px(10), rect.width, rect.bottom - row.bottom - pen.px(10))
         if self.legend_page == "Symbols":
             self._draw_symbols(target, below, entries, 2)
         else:
             self._draw_keys(target, below, keys)
+
+    def _offer_lesson(self, target, corner: str, at) -> None:
+        """The way back into the guided first hunt, which an environment does not have."""
+        pen, label = self.app.pen, "Fly the first hunt again"
+        button = pygame.Rect(0, 0, pen.width(label, "body") + pen.px(28), pen.px(30))
+        setattr(button, corner, at)
+        if not self.app.external and self.app.ui.button(target, "first hunt", button, label):
+            self.app.fly_lesson()
 
     def _draw_symbols(self, target, rect, entries, columns) -> None:
         pen, theme = self.app.pen, self.app.theme

@@ -223,8 +223,9 @@ class DroneJammerEnv(gym.Env):
         The window flies a copy, so nothing done in it changes this environment.
         """
         from .gui.app import App
-        App(copy.deepcopy(self.sim), log_path=self.log_path if self.use_logging else None,
-            **self._window_options).run()
+        app = App(copy.deepcopy(self.sim), log_path=self.log_path if self.use_logging else None, **self._window_options)
+        app.lesson.put_off()        # the window is for this environment's mission, not for the guided first hunt
+        app.run()
 
     def apply_preset(self, name: str) -> None:
         self.sim.apply_preset(name)

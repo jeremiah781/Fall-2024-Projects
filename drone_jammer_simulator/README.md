@@ -19,7 +19,7 @@ pip install -e .
 python -m drone_jammer
 ```
 
-The first time, four short notes explain the chart. The autopilot flies until you click the map or touch an arrow key; `P` hands it back. `N` starts another mission.
+The first time, the window takes you through a first hunt: five cards on the chart, and each waits until you have done what it says. *Skip the lesson* is on every card. In a free flight the autopilot flies until you click the map or touch an arrow key; `P` hands it back. `N` starts another mission.
 
 | Option | What it does |
 | --- | --- |
@@ -75,6 +75,10 @@ The skill is to find the jammer from a distance: flying right onto it also ends 
 Close to the jammer GPS fails, and the drone then goes by dead reckoning: it flies to where it *thinks* your point is, and your bearing lines start from where it thinks *it* is.
 
 Setup can hide two or three jammers, to be reported one after the other, and set them on the move, which makes old bearing lines go stale.
+
+**The first hunt** takes a new user through these steps on one friendly map, a card at a time: mission 8437 with the easy settings, whatever your own are. `F1` flies it again, and so does a button in the Legend tab. It is practice: it is not kept in the Record tab and sets no best, and your settings are back when it is over. A start that asks for something else (a flight file, `--mission`, `--daily`, `--compare` or `--hunt`) leaves it for the next time, and so does the compact window.
+
+The map was found by measuring. Of the first 28,000 missions, 23 have the jammer 350 to 500 m from the start and in clear view, the limit line between the two, a lobe of 12° or less, and free ground with GPS to both sides. Each was flown by script the way the cards ask, 16 times; the best five through the lesson itself, 66 times; and the best two 198 times, with different timings. This one gives a careful beginner the most: 48 of 100 in the middle, half of the tries between 32 and 67, with the mark 77 m off; the runner-up gives 36. From that far the lobe is good to about 9°, so two lines cannot do much better: a third from another side, or a wider crossing, is how the next hunt does.
 
 **Today's hunt** (in Setup, or `--daily`) is one map a day with the standard settings, so everyone hunts the same jammer; only your first try counts. `Ctrl+C` copies the result of a flight as one line to pass on.
 
