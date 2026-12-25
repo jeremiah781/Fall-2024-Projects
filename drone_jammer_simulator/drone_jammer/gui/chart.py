@@ -10,7 +10,7 @@ import numpy as np
 import pygame
 import pygame.gfxdraw
 
-from ..field import GRID_NODES
+from ..field import GRID_NODES, weather_loss_db
 from ..geometry import distance_to_rects
 from ..radio import jam_to_signal_limit
 from . import symbols
@@ -40,7 +40,12 @@ class Chart:
         self.unit, self.grid_step = "m", 0.0       # 0 picks a step that suits the zoom
         self.survey, self.debug, self.animate, self.oblique = False, False, True, False
         self.azimuth, self.turning = math.radians(28), False    # of the block view
+        self.weather = True             # draw clouds, fog, rain and wind
+        self.blind = False              # a hunt is on: nothing may give the jammer away
         self.track = self.estimates = np.zeros((0, 2))
+        self.route, self.bearings, self.mark = [], [], None     # what the pilot has drawn
+        self.rival = None               # (path, position, name) of a flight to compare with
+        self.crosshair = False          # the cursor is moved with a gamepad, so it has to be shown
         self._onto = None           # (area, view) while painting something other than the window
         self._random = np.random.default_rng(1)
         self._clock, self._running, self._blown = None, 0.0, np.zeros(2)    # drift of the weather
@@ -110,7 +115,7 @@ class Chart:
     def height_map(self, reading):
         """Interference above the GPS limit on the whole field, in dB."""
         # The worker gets its own copy of the settings, and the key names all of them.
-        radio, weather_db = replace(self.sim.config.radio), round(2 * self.sim.weather_db) / 2
+        radio, weather_db = replace(self.sim.config.radio), round(2 * weather_loss_db(reading.weather)) / 2
         field = copy.copy(self.sim.field)
         field.radio = radio
         key = (id(self.sim.field), weather_db, radio.jammer_eirp_dbm, radio.jammer_kind,
@@ -133,13 +138,24 @@ class Chart:
         np.maximum(self.surveyed, seen, out=self.surveyed)
 
     def is_surveyed(self, point) -> bool:
-        if not self.survey:
+        if not self.veiled:
             return True
         cell = np.clip(np.rint(np.asarray(point) * (GRID_NODES - 1) / self.sim.config.world.size),
                        0, GRID_NODES - 1).astype(int)
         return bool(self.surveyed[cell[1], cell[0]] > 0.5)
 
+    @property
+    def veiled(self) -> bool:
+        """Only the ground flown over is shown."""
+        return self.survey or self.blind
+
+    def limit_lines(self) -> list:
+        """The edge of usable GPS on the map as painted last, in metres."""
+        return self._relief.picture.limit_lines if self._relief.picture else []
+
     def jammer_visible(self, reading) -> bool:
+        if self.blind:
+            return False
         return self.sim.status != "flying" or self.is_surveyed(self.sim.jammer)
 
     def symbol_places(self, reading) -> list:
@@ -159,17 +175,27 @@ class Chart:
             self._draw_block(target, reading)
         else:
             self._draw_ground(target, reading)
-            self._draw_weather(target, reading, clock)      # printed under the symbols
+            if self.weather:
+                self._draw_weather(target, reading, clock)      # printed under the symbols
             self._draw_buildings(target, reading)
             self._draw_lettering(target, reading)
+            self._draw_rival_path(target, self.to_screen)
             self._draw_tracks(target)
+            self._draw_plans(target, reading)
             self._draw_symbols(target, reading)
+            self._draw_rival(target, self.to_screen)
             if self.debug:
                 self._draw_debug(target, reading)
         target.set_clip(None)
         self._draw_frame(target)
         self._draw_key(target)
         if cursor and self.rect.collidepoint(cursor) and not self.oblique:
+            if self.crosshair:
+                for dx, dy in ((1, 0), (0, 1)):
+                    r = self.pen.px(12)
+                    ends = (cursor[0] - r * dx, cursor[1] - r * dy), (cursor[0] + r * dx, cursor[1] + r * dy)
+                    stroke(target, self.theme.paper, *ends, 5)
+                    stroke(target, self.theme.ink, *ends, 2)
             self._draw_tooltip(target, reading, cursor)
 
     def _painted_view(self) -> tuple:
@@ -191,7 +217,7 @@ class Chart:
         covers = x0 <= view[0] + 0.01 and y0 <= view[1] + 0.01 and x1 >= view[2] - 0.01 and y1 >= view[3] - 0.01
         if covers and abs(have - (x1 - x0) * scale) < 1:
             key = (self._relief.version, have, self.unit, self.grid_step,
-                   int(self.surveyed.sum() / 25) if self.survey else None)
+                   int(self.surveyed.sum() / 25) if self.veiled else None)
             if key != self._layer_key:
                 self._layer, self._layer_key = pygame.Surface((have, have)), key
                 self._onto = (self._layer.get_rect(), relief.view)
@@ -207,13 +233,13 @@ class Chart:
         stretched = np.maximum(np.rint(far - corner), 1).astype(int)
         if stretched.max() < 4 * self.rect.width:
             target.blit(pygame.transform.scale(surface, stretched.tolist()), np.rint(corner).astype(int).tolist())
-        if self.survey:
+        if self.veiled:
             self._draw_unsurveyed(target)
         self._draw_grid(target)
 
     def _paint_layer(self, layer, surface, relief) -> None:
         layer.blit(surface, (0, 0))
-        if self.survey:
+        if self.veiled:
             self._draw_unsurveyed(layer)
         self._draw_grid(layer)
         self._spots = sorted(self._draw_limit(layer, relief), key=lambda spot: spot.bend)
@@ -224,17 +250,20 @@ class Chart:
         height, whole = self.height_map(reading), (0.0, 0.0, size, size)
         drape = self._drape.request((self._heights.version, self.rect.width, theme.name),
                                     height, size, whole, self.rect.width, theme, sim.jammer)
-        stamp = int(self.surveyed.sum() / 60) if self.survey else None
+        stamp = int(self.surveyed.sum() / 60) if self.veiled else None
         block = self._block.request(
             (self._drape.version, round(self.azimuth, 3), self.turning, stamp), height, drape.pixels, size,
             reading.obstacles, self.azimuth, self.rect.width, theme,
-            self.surveyed.copy() if self.survey else None, 1 if self.turning else 2)
+            self.surveyed.copy() if self.veiled else None, 1 if self.turning else 2)
         surface = self._picture(self._block)
         target.blit(surface if surface.get_width() == self.rect.width
                     else pygame.transform.scale(surface, self.rect.size), self.rect)
 
         def place(points):
-            return block.on_ground(points) * self.rect.width / block.pixels.shape[0] + self.rect.topleft
+            points = np.asarray(points, dtype=float)
+            shown = block.on_ground(points) * self.rect.width / block.pixels.shape[0] + self.rect.topleft
+            return shown if points.ndim > 1 else shown[0]
+        self._draw_rival_path(target, place)
         if len(self.track) > 1:
             trail(target, theme.nav, place(self.track).tolist(), 2.4 * pen.scale, theme.land[2])
         if self.jammer_visible(reading):
@@ -246,6 +275,7 @@ class Chart:
         step = block.turn(size / 2 + reading.velocity[0], size / 2 + reading.velocity[1])
         heading = math.atan2(step[1], step[0]) if reading.velocity.any() else math.pi / 2
         symbols.drone(pen, target, aloft, heading, theme.nav, theme.paper)
+        self._draw_rival(target, place)
         self._draw_north(target)
 
     def _draw_north(self, target) -> None:
@@ -326,13 +356,13 @@ class Chart:
             inward = np.column_stack([ahead[:, 1], -ahead[:, 0]])
             margin = np.array([20, 20])
             visible = np.all((points > area.topleft - margin) & (points < area.bottomright + margin), axis=1)
-            if self.survey:
+            if self.veiled:
                 visible &= [self.is_surveyed(self.to_world(p)) for p in points]
             for i in np.flatnonzero(visible):
                 if i + 1 < len(points) and visible[i + 1]:
                     stroke(target, theme.jam, points[i], points[i + 1], 1.9 * pen.scale)
                 stroke(target, theme.jam, points[i], points[i] + inward[i] * comb, 1.0)
-            if not self.survey:
+            if not self.veiled:
                 candidates += self._lettering_spots(points, inward)
         return candidates
 
@@ -349,6 +379,10 @@ class Chart:
             mast = pygame.Rect(0, 0, pen.px(56), pen.px(56))
             mast.midbottom = round(foot[0]), round(foot[1]) + pen.px(12)
         clutter = [self.to_screen(self.track)] if len(self.track) else []
+        if self.mark is not None and not self.blind:        # the line from the mark to the jammer
+            clutter.append(self.to_screen(np.linspace(self.mark, self.sim.jammer, 120)))
+        if self.rival is not None:
+            clutter.append(self.to_screen(self.rival[0]))
         for x, y, angle, level in self._relief.picture.labels:
             at = self.to_screen([x, y])
             clutter.append(at[None])
@@ -444,6 +478,46 @@ class Chart:
             return
         trail(target, self.theme.nav, self.to_screen(self.track).tolist(), 2.4 * self.pen.scale, self.theme.land[2])
         dashes(target, self.theme.nav, self.to_screen(self.estimates[-300:]).tolist(), 5, 5, 1.2 * self.pen.scale)
+
+    def _draw_rival_path(self, target, place) -> None:
+        """The other flight: a cased line, as maps draw a road."""
+        if self.rival is not None and len(self.rival[0]) > 1:
+            trail(target, self.theme.paper, place(self.rival[0]).tolist(), 2.4 * self.pen.scale, self.theme.ink)
+
+    def _draw_rival(self, target, place) -> None:
+        """Its drone in ink, with the name of whoever flew it."""
+        if self.rival is None:
+            return
+        _, position, name = self.rival
+        theme, pen, at = self.theme, self.pen, place(position)
+        symbols.drone(pen, target, at, math.pi / 2, theme.ink, theme.paper, 28)
+        pen.text(target, name, (at[0] + pen.px(18), at[1]), "strong", theme.ink, "midleft", halo=theme.paper)
+
+    def _draw_plans(self, target, reading) -> None:
+        """What the pilot put on the chart: bearing lines, the route and the mark."""
+        theme, pen, size = self.theme, self.pen, self.sim.config.world.size
+        for origin, angle in self.bearings:
+            far = np.asarray(origin) + 1.5 * size * np.array([math.cos(angle), math.sin(angle)])
+            ends = self.rect.inflate(4, 4).clipline(*(p.tolist() for p in self.to_screen([origin, far])))
+            if ends:
+                stroke(target, theme.paper, *ends, 3.4 * pen.scale)
+                dashes(target, theme.jam, ends, 9 * pen.scale, 5 * pen.scale, 1.5 * pen.scale)
+            pen.disc(target, self.to_screen(origin), pen.px(3), theme.jam, theme.paper)
+        if self.route:
+            points = self.to_screen(np.vstack([reading.estimate, *self.route])).tolist()
+            dashes(target, theme.nav, points, 8 * pen.scale, 6 * pen.scale, 1.8 * pen.scale)
+            for point in points[1:]:
+                symbols.waypoint(pen, target, point, theme.nav, theme.paper)
+        if self.mark is not None:
+            at = self.to_screen(self.mark)
+            if not self.blind and self.sim.guess is not None:       # the answer, and how far off it was
+                foot = self.to_screen(self.sim.jammer)
+                stroke(target, theme.paper, at, foot, 5 * pen.scale)
+                stroke(target, theme.ink, at, foot, 1.8 * pen.scale)
+                if math.dist(at, foot) > pen.px(80):
+                    pen.text(target, say_distance(self.sim.guess_error, self.unit), (at + foot) / 2, "strong", theme.ink,
+                             "center", halo=theme.paper)
+            symbols.mark(pen, target, at, theme.nav, theme.paper)
 
     def _draw_symbols(self, target, reading) -> None:
         theme, pen = self.theme, self.pen

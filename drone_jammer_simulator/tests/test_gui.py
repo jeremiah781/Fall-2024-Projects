@@ -8,9 +8,10 @@ import pytest
 from drone_jammer import DroneJammerEnv, Simulation
 from drone_jammer.__main__ import parse
 from drone_jammer.gui.app import App
-from drone_jammer.gui.panel import TABS
 from drone_jammer.gui.theme import THEMES, get_theme
 from drone_jammer.simulation import CAPTURED, FLYING
+
+TABS = ("Receiver", "Weather", "Setup", "Record", "Legend")
 
 
 @pytest.fixture
@@ -102,11 +103,12 @@ def test_arrow_up_goes_up_the_screen(monkeypatch):
 
 def test_mission_end_is_logged_once_and_n_starts_another(home):
     app = App(Simulation(seed=5), size=(1280, 800))
+    app.tips.finish()
     app.speed = 4.0
     pass_time(app, 20)
     assert app.sim.status == CAPTURED
     app._finish_mission()
-    assert len((home / "missions.csv").read_text().splitlines()) == 2
+    assert len((home / "record.csv").read_text().splitlines()) == 2
     press(app, pygame.K_n)
     assert app.sim.status == FLYING and app.sim.time == 0 and len(app.recorder.readings) == 1
     app.close()
@@ -411,8 +413,9 @@ def test_tab_keys_leave_compact_mode():
 
 
 def test_a_log_that_cannot_be_written_is_only_a_notice(home):
-    (home / "missions.csv").mkdir(parents=True)
+    (home / "record.csv").mkdir(parents=True)
     app = App(Simulation(seed=5), size=(900, 600))
+    app.tips.finish()
     app.speed = 4.0
     pass_time(app, 20)
     assert app.sim.status == CAPTURED and "not logged" in app._notice
@@ -430,8 +433,7 @@ def test_no_obstacle_hangs_over_the_edge_of_the_block():
 
 
 def test_grid_labels_show_the_coordinate_they_mark():
-    from drone_jammer.gui.panel import GRID_CHOICES
-    from drone_jammer.gui.units import UNITS, format_distance
+    from drone_jammer.gui.units import GRID_CHOICES, UNITS, format_distance
     for unit, choices in GRID_CHOICES.items():
         for choice in choices:
             for k in range(1, 5):
@@ -501,6 +503,6 @@ def test_replayed_weather_is_shown_as_it_was(app):
 
 def test_command_line():
     options = parse(["--seed", "3", "--preset", "easy", "--theme", "night", "--compact"])
-    assert (options.seed, options.preset, options.theme, options.compact) == (3, "easy", "night", True)
+    assert (options.mission, options.preset, options.theme, options.compact) == (3, "easy", "night", True)
     with pytest.raises(SystemExit):
         parse(["--seed", "-1"])

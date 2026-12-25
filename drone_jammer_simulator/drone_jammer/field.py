@@ -41,7 +41,7 @@ class InterferenceField:
         spacing = self.size / (GRID_NODES - 1)
         rough = gaussian_filter(rng.standard_normal((GRID_NODES, GRID_NODES)),
                                 radio.shadow_correlation / spacing / 2, mode="reflect")
-        self._shadow_unit = (rough - rough.mean()) / max(rough.std(), 1e-9)
+        self.shadow = (rough - rough.mean()) / max(rough.std(), 1e-9)
 
     def wall_loss_db(self, points, rects):
         """Loss from the buildings standing between the jammer and each point."""
@@ -58,7 +58,7 @@ class InterferenceField:
                 + 10 * self.radio.path_loss_exponent * np.log10(distance))
         nodes = points.T[::-1] * (GRID_NODES - 1) / self.size
         shadow = self.radio.shadow_std * map_coordinates(
-            self._shadow_unit, nodes, order=1, mode="nearest")
+            self.shadow, nodes, order=1, mode="nearest")
         return (self.radio.jammer_eirp_dbm - loss + shadow
                 - self.wall_loss_db(points, rects) - weather_db)
 

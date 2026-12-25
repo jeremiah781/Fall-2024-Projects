@@ -1,12 +1,14 @@
 """The window: layout, input, time keeping and everything the panels have in common."""
 from __future__ import annotations
 
-import json
 import math
 import os
+import subprocess
+import sys
+import tempfile
 import time
 from collections import deque
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -14,51 +16,89 @@ import numpy as np
 import pygame
 
 from ..config import JAMMER_KINDS
+from ..flight import SUFFIX, Flight, FlightError
+from ..geometry import distance_to_rects
 from ..simulation import FLYING, Simulation
+from . import preferences
 from .chart import Chart
 from .draw import Pen
-from .panel import GRID_CHOICES, TABS, Panel
+from .gamepad import Gamepad
+from .panel import Panel, tabs_of
+from .preferences import TEXT_SIZES, data_folder
 from .receiver import ReceiverPanel
+from .record import Record
 from .recorder import Recorder
-from .theme import ALIASES, THEMES, get_theme
+from .sound import Sounds
+from .theme import THEMES, get_theme
+from .tips import Tips
 from .ui import Ui
-from .units import UNITS
 
 FULL_SIZE, COMPACT_SIZE = (1600, 1000), (900, 1060)
 STACKED_SIZE = (960, 1720)  # for windows taller than wide
 TICK = 1 / 60               # s of simulated time per physics step in the window
-RECORD_EVERY = 6            # steps, so ten readings and autopilot decisions a second
+RECORD_EVERY = 6            # steps, so ten readings and steering decisions a second
 SPEEDS = (1.0, 2.0, 4.0)
 AIRFRAME_LAG = 0.3          # s; people see the drone accelerate, agents get crisp steps
+STILL = 6                   # px the mouse may move and still have clicked
 MOVES = {
     pygame.K_UP: (0, 1), pygame.K_w: (0, 1), pygame.K_DOWN: (0, -1), pygame.K_s: (0, -1),
     pygame.K_LEFT: (-1, 0), pygame.K_a: (-1, 0), pygame.K_RIGHT: (1, 0), pygame.K_d: (1, 0),
 }
 
 
-def data_folder() -> Path:
-    """Where preferences, the mission log and saved pictures go."""
-    return Path(os.environ.get("DRONE_JAMMER_HOME", Path.home() / ".drone_jammer"))
+@dataclass
+class Session:
+    """One flight on the chart: the user's own, or a saved one being watched."""
+
+    sim: Simulation
+    recorder: Recorder
+    hunt: bool = False
+    autopilot: bool = True
+    route: list = field(default_factory=list)       # points to fly to, in metres
+    mark: np.ndarray | None = None                  # where the hunter thinks the jammer is
+    bearings: list = field(default_factory=list)    # (from where, angle) of every line drawn
+    by_hand: float = 0.0                            # s flown by keys, clicks or gamepad
+    by_autopilot: float = 0.0
+    kept: bool = False                              # its result is in the record
+    cut_short: bool = False                         # an environment stopped it before it was over
+    surveyed: np.ndarray | None = None              # of the chart, while another session is shown
+    flight: Flight | None = None                    # the saved flight, if it is one
+
+
+def _of_session(name: str) -> property:
+    return property(lambda self: getattr(self.session, name), lambda self, value: setattr(self.session, name, value))
 
 
 class App:
-    """``external=True`` means an environment steps the simulation and this only shows it."""
+    """``external=True`` means an environment steps the simulation and this only shows it.
+
+    ``bare`` leaves out everything one could click, for pictures.  ``remember`` restores
+    and stores the settings of the mission, not only those of the window.
+    """
 
     open_windows: ClassVar[set] = set()       # pygame has one display; the last App to close shuts it
+    sim, recorder = _of_session("sim"), _of_session("recorder")
+    autopilot, cut_short = _of_session("autopilot"), _of_session("cut_short")
 
     def __init__(self, sim: Simulation, theme: str | None = None, fullscreen: bool = False,
                  compact: bool = False, offscreen: bool = False, external: bool = False,
-                 size: tuple | None = None, log_path: Path | None = None):
-        self.sim = sim
-        self.log_path = log_path or data_folder() / "missions.csv"
-        self.compact, self.offscreen, self.external = compact, offscreen, external
+                 size: tuple | None = None, log_path: Path | None = None, hunt: bool | None = None,
+                 text_size: str | None = None, bare: bool = False, remember: bool = False):
+        self.log_path = log_path
+        self.compact, self.offscreen, self.external, self.bare = compact, offscreen, external, bare
         self.fullscreen = fullscreen and not offscreen
-        self.closed = False
-        self.preferences = {} if external or offscreen else self._load_preferences()
-        self.theme = get_theme(theme or self.preferences.get("theme", "day"))
+        self.closed, self._remember = False, remember
+        chosen = {} if external or offscreen else preferences.load()
+        self.theme = get_theme(theme or chosen.get("theme", "day"))
+        self.text_size = text_size or chosen.get("text_size", "Normal")
+        self.session = Session(sim, Recorder(sim), hunt=False if external else chosen.get("hunt", False) if hunt is None else hunt)
+        self._home = self.session           # the user's own flight, while a saved one is shown
+        self.autopilot = not self.session.hunt
+        self.rival: Recorder | None = None  # another flight on the same map, to compare with
+        self.rival_flight: Flight | None = None
 
         pygame.font.init()
-        want = size or (COMPACT_SIZE if compact else FULL_SIZE)
+        want = size or (COMPACT_SIZE if compact else chosen.get("window", FULL_SIZE))
         if offscreen:       # without the display, which would take over the process's signals
             self.window = pygame.Surface(want)
         else:
@@ -68,37 +108,44 @@ class App:
             self._open_window()
             self.open_windows.add(self)
         self.clock = pygame.time.Clock()
+        live = not (external or offscreen)
+        self.sounds = Sounds(chosen.get("volume", 0.5), chosen.get("muted", False)) if live else None
+        self.pad = Gamepad() if live else None
+        self.record = None if external or bare else Record(data_folder())
 
         self.pen = Pen(1.0)
         self.ui = Ui(self.pen, self.theme)
         self.chart = Chart(sim, self.pen, self.theme, wait=offscreen)
         self.receiver = ReceiverPanel(sim.link, self.pen, self.theme)
-        self.recorder = Recorder(sim)
         self.panel = Panel(self)
-        self.chart.unit = self.preferences.get("unit", "m")
-        self.chart.animate = self.preferences.get("animate", True)
-        self.chart.grid_step = self.preferences.get("grid_step", 0.0)
+        self.chart.unit = chosen.get("unit", "m")
+        self.chart.animate = chosen.get("animate", True) and not bare
+        self.chart.grid_step = chosen.get("grid_step", 0.0)
+        self.tips = Tips(live and not compact and not chosen.get("tips_seen", False))
 
-        self.tab, self.autopilot, self.paused, self.speed = TABS[0], True, False, 1.0
+        self.tab, self.paused, self.speed = chosen.get("tab", "Receiver"), False, 1.0
         self.cursor = None
         self.timing = False
         self._times: deque = deque(maxlen=90)
         self._eased: dict = {}
-        self._frame = None
+        self._frame = self._frame_key = None
         self._notice, self._notice_until = "", 0.0
-        self._drag = None
+        self._drag, self._pressed_at = None, (0, 0)
+        self._by_pad = False        # the crosshair is moved with the gamepad
+        self._movie = None          # (process, path) while a GIF is being made
         self._owed = 0.0            # simulated time not yet flown
         self._step = 0
         self.deadline = None        # s of mission time at which an environment stops
-        self.cut_short = False      # an environment stopped the episode before the mission ended
-        self.best_score = None
-        self.missions_flown = 0
+        self.previous_best = None   # in the record, before the mission that just ended
         self._dt = TICK
         self.now = 0.0              # s of real time shown, drives the weather marks
         if not external:
             sim.config.world.response_time = AIRFRAME_LAG
+            if remember and isinstance(chosen.get("mission"), dict):
+                preferences.restore_mission(sim, chosen["mission"])
+                sim.start(sim.number)
             if sim.status != FLYING:        # handed over by an environment whose episode had ended
-                sim.reset(np.random.default_rng(sim.frame_seed))
+                sim.start(sim.next_number())
         self._begin_mission()
         self._lay_out()
 
@@ -120,7 +167,8 @@ class App:
         width, height = self.window.get_size()
         stacked = not self.compact and height >= 1.1 * width
         base = COMPACT_SIZE if self.compact else STACKED_SIZE if stacked else FULL_SIZE
-        scale = float(np.clip(min(width / base[0], height / base[1]), 0.6, 3.0))
+        fit = min(width / base[0], height / base[1]) * TEXT_SIZES[self.text_size]
+        scale = float(np.clip(fit, 0.6, 3.0))
         if abs(scale - self.pen.scale) > 1e-3:
             self.pen = Pen(scale)
             for part in (self.ui, self.chart, self.receiver):
@@ -143,7 +191,8 @@ class App:
             side = max(min(room - tall, width - left - right), px(120))
             self.chart.rect = pygame.Rect(left + (width - left - right - side) // 2, top, side, side)
             wide = min(width - 2 * right, px(900))
-            self.column_rect = pygame.Rect((width - wide) // 2, top + side + below + px(12), wide, tall - px(26))
+            y = top + side + below + px(12)
+            self.column_rect = pygame.Rect((width - wide) // 2, y, wide, height - strip - px(14) - y)
             self.edges = self.column_rect.left, self.column_rect.right
         else:
             gap = px(44)
@@ -155,44 +204,248 @@ class App:
             self.edges = self.chart.rect.left, self.column_rect.right
 
     # -- missions --------------------------------------------------------------------
-    def new_mission(self) -> None:
+    @property
+    def watching(self) -> bool:
+        """A saved flight is on the chart."""
+        return self.session.flight is not None
+
+    @property
+    def over(self) -> bool:
+        return self.sim.status != FLYING or self.cut_short
+
+    @property
+    def flying(self) -> bool:
+        """The user's own flight is in the air and on the chart, live."""
+        return not (self.external or self.watching or self.over) and self.recorder.cursor is None
+
+    @property
+    def pilot(self) -> str:
+        if self.watching:
+            return self.session.flight.pilot
+        return "Autopilot" if self.session.by_autopilot > self.session.by_hand else "You"
+
+    def new_mission(self, number: int | None = None) -> None:
+        """Fly mission ``number``, or the one after this."""
+        self.close_flight()
         self._finish_mission()
-        # Seeded by the last mission, not by how long it took, so --seed repeats all of them.
-        self.sim.reset(np.random.default_rng(self.sim.frame_seed))
+        self.sim.start(self.sim.next_number() if number is None else number)
         self._begin_mission()
 
+    def fly_again(self) -> None:
+        """The same mission from the start."""
+        if self.watching and self.sim.number is not None:
+            number, flight = self.sim.number, self.session.flight
+            self.new_mission(number)
+            if flight.same_map(self.sim):
+                self.compare(flight)
+        else:
+            self.new_mission(self.sim.number)
+        self.say(f"Mission {self.sim.number}, from the start.")
+
     def _begin_mission(self) -> None:
+        session = self.session
         self._mission = self.sim.field      # a new one is made for every mission
-        self._logged, self._frame_key = False, None
+        session.kept, session.mark, session.route, session.bearings = False, None, [], []
+        session.by_hand = session.by_autopilot = 0.0
         self._owed, self._step, self._course = 0.0, 0, None
-        self._eased.clear()
         self.recorder.clear()
+        self._show(session)
+        if self.rival_flight and not self.rival_flight.same_map(self.sim):
+            self.rival = self.rival_flight = None
+        if self.sounds:
+            self.sounds.begin()
+        self._record()
+
+    def _show(self, session: Session) -> None:
+        """Put a session on the chart."""
+        self.session = session
+        self.chart.sim, self.receiver.link = session.sim, session.sim.link
         self.chart.new_mission()
         self.chart.reset_view()
-        self._record()
+        if session.surveyed is not None:
+            self.chart.surveyed, session.surveyed = session.surveyed, None
+        self._frame_key = None
+        self._eased.clear()
 
     def _record(self) -> None:
         reading = self.sim.last_reading if self.external and self.sim.last_reading else self.sim.reading()
         self.recorder.add(reading)
         self.chart.note_position(reading)
 
-    def _finish_mission(self) -> None:
-        """Keep score, and write one line per mission in the environment's format."""
-        if self.external or self._logged or self.sim.status == FLYING:
+    def set_hunt(self, on: bool) -> None:
+        """Start hunting, or stop.  Either way a new mission begins: this map has been seen."""
+        self.close_flight()
+        self.session.hunt, self.autopilot = on, not on
+        self.tips.finish()
+        self.new_mission()
+        self.say("Find the jammer. The magenta lobe points at it." if on else "The jammer is on the chart again.", 6)
+
+    def fly_to(self, point, then: bool = False) -> None:
+        """Send the drone to a point; ``then`` adds it to the end of the route instead."""
+        size, obstacles = self.sim.config.world.size, self.sim.obstacles
+        point = np.clip(np.asarray(point, dtype=float), self.sim.config.world.drone_radius + 3,
+                        size - self.sim.config.world.drone_radius - 3)
+        if len(obstacles) and distance_to_rects(point, obstacles).min() < self.sim.config.world.drone_radius:
+            self.say("There is an obstacle in that place.")
             return
-        self._logged = True
-        self.missions_flown += 1
-        sim, score = self.sim, self.sim.score()
-        self.best_score = score if self.best_score is None else max(score, self.best_score)
+        first = self.autopilot
+        self.autopilot = False
+        self.session.route = [*self.session.route, point] if then else [point]
+        self._course = self.sim.heading_to(self.session.route[0])
+        if first:
+            self.say("You are flying. P hands back to the autopilot.")
+
+    def place_mark(self, point) -> None:
+        if not self.session.hunt:
+            self.say("Marks are for hunts. B starts one.")
+        elif self.flying:
+            self.session.mark = np.clip(np.asarray(point, dtype=float), 0, self.sim.config.world.size)
+
+    def draw_bearing(self) -> None:
+        """Rule a line from where the drone thinks it is towards what the antenna hears."""
+        if self.flying:
+            self.session.bearings.append((self.sim.navigator.estimate.copy(), self.sim.finder.bearing))
+            self.session.bearings = self.session.bearings[-12:]
+
+    def report(self) -> None:
+        """End the hunt with the mark as the answer."""
+        if self.session.hunt and self.flying:
+            if self.session.mark is None:
+                self.say("Right-click where you think the jammer is, then report.")
+                return
+            self.sim.report(self.session.mark)
+            self._record()
+            self._finish_mission()
+
+    def _finish_mission(self) -> None:
+        """Keep the result of the user's own flight."""
+        session, sim = self._home, self._home.sim
+        if self.external or session.kept or sim.status == FLYING:
+            return
+        session.kept = True
+        flight = Flight.of(sim, session.recorder.readings,
+                           "Autopilot" if session.by_autopilot > session.by_hand else "You", session.hunt)
+        if self.record:
+            self.previous_best = self.record.best(Record.group_of(flight.hunt, flight.pilot))
+        if self.sounds:
+            self.sounds.ended(flight.found)
         if self.offscreen:
             return
-        from ..env import write_log
         try:
-            write_log(self.log_path, self.missions_flown, score, round(sim.time / sim.config.world.step_dt), 0.0,
-                      sim.status)
+            self.record.add(flight, sim.preset)
+            if self.log_path:
+                from ..env import write_log
+                write_log(self.log_path, len(self.record.entries), sim.score(),
+                          round(sim.time / sim.config.world.step_dt), 0.0, sim.status)
         except OSError as problem:
             self.say(f"The mission was not logged: {problem.strerror}", 8)
 
+    # -- saved flights ------------------------------------------------------------------
+    def this_flight(self) -> Flight:
+        return self.session.flight or Flight.of(self.sim, self.recorder.readings, self.pilot, self.session.hunt)
+
+    def open_flight(self, source, compare: bool = False) -> None:
+        """Show a flight from a file, or beside the one on the chart if ``compare``."""
+        try:
+            flight = source if isinstance(source, Flight) else Flight.load(source)
+        except FlightError as problem:
+            self.say(str(problem), 8)
+            return
+        if compare:
+            self.compare(flight)
+            return
+        if not self.watching:
+            self.session.surveyed = self.chart.surveyed
+        recorder = Recorder(flight.sim)
+        for reading in flight.readings:
+            recorder.add(reading)
+        self.tips.finish()
+        self._show(Session(flight.sim, recorder, flight.hunt, False, mark=flight.sim.guess, kept=True,
+                           cut_short=flight.cut_short, flight=flight))
+        if self.rival_flight and not self.rival_flight.same_map(flight.sim):
+            self.rival = self.rival_flight = None
+        recorder.toggle_play()
+
+    def close_flight(self) -> None:
+        """Back from a saved flight to the user's own, which waited."""
+        if self.watching:
+            self._show(self._home)
+
+    def compare(self, flight: Flight) -> None:
+        if not flight.same_map(self.sim):
+            other = f"mission {flight.sim.number}" if flight.sim.number is not None else "another map"
+            self.say(f"That flight was on {other}, so there is nothing to compare here.", 6)
+            return
+        self.rival_flight, self.rival = flight, Recorder(flight.sim)
+        for reading in flight.readings:
+            self.rival.add(reading)
+
+    def stop_comparing(self) -> None:
+        self.rival = self.rival_flight = None
+
+    def rival_name(self) -> str:
+        name = self.rival_flight.pilot
+        return f"{name} before" if name == self.pilot else name
+
+    def drop(self, path: str) -> None:
+        """A file was dropped on the window: compare if it is the same map, else open it."""
+        try:
+            flight = Flight.load(path)
+        except FlightError as problem:
+            self.say(str(problem), 8)
+            return
+        self.open_flight(flight, compare=flight.same_map(self.sim) and self.sim.time > 0)
+
+    def save_flight(self, flight: Flight | None = None) -> Path | None:
+        flight = flight or self.this_flight()
+        name = f"mission-{flight.sim.number if flight.sim.number is not None else 'x'}-{time.strftime('%Y%m%d-%H%M%S')}"
+        try:
+            path = flight.save(data_folder() / "saved" / (name + SUFFIX))
+        except OSError as problem:
+            self.say(f"The flight was not saved: {problem.strerror}", 8)
+            return None
+        self.say(f"Saved {path}", 8)
+        return path
+
+    def make_gif(self, flight: Flight | None = None) -> None:
+        """Export a flight as a moving picture, in a process of its own so that nothing here waits."""
+        if self._movie or self.offscreen:
+            return
+        flight = flight or self.this_flight()
+        number = flight.sim.number if flight.sim.number is not None else "x"
+        target = data_folder() / "pictures" / f"mission-{number}-{time.strftime('%Y%m%d-%H%M%S')}.gif"
+        folder = Path(tempfile.mkdtemp(prefix="drone_jammer_"))
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            command = [sys.executable, "-m", "drone_jammer", str(flight.save(folder / "flight")), "--gif", str(target),
+                       "--theme", self.theme_key(), "--unit", self.chart.unit]
+            if self.rival_flight and self.rival_flight.same_map(flight.sim) and self.rival_flight is not flight:
+                command += ["--compare", str(self.rival_flight.save(folder / "rival"))]
+            package = str(Path(__file__).resolve().parents[2])
+            paths = os.pathsep.join(p for p in (package, os.environ.get("PYTHONPATH")) if p)
+            process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                       env={**os.environ, "PYTHONPATH": paths})
+        except OSError as problem:
+            self.say(f"The GIF was not made: {problem}", 8)
+            return
+        self._movie = process, target, folder
+
+    def _watch_movie(self) -> None:
+        process, target, folder = self._movie
+        if process.poll() is None:
+            return
+        self._movie = None
+        problem = (process.stderr.read().strip().splitlines() or ["unknown reason"])[-1]
+        process.stderr.close()
+        for left in folder.glob("*" + SUFFIX):      # only what make_gif put there
+            left.unlink(missing_ok=True)
+        folder.rmdir()
+        if process.returncode == 0 and target.exists():
+            self.say(f"Saved {target} ({target.stat().st_size / 1e6:.1f} MB)", 10)
+        else:
+            self.say(f"The GIF was not made: {problem}", 10)
+
+    # -- settings -------------------------------------------------------------------------
     def apply_preset(self, name: str) -> None:
         self.sim.apply_preset(name)
         self.say(f"{name} settings are in force.")
@@ -210,6 +463,16 @@ class App:
         self.theme = get_theme(name)
         for part in (self.ui, self.chart, self.receiver):
             part.theme = self.theme
+
+    def theme_key(self) -> str:
+        return next(key for key, theme in THEMES.items() if theme is self.theme)
+
+    def toggle_mute(self) -> None:
+        if self.sounds is None or not self.sounds.available:
+            self.say("There is no sound device.")
+            return
+        self.sounds.muted = not self.sounds.muted
+        self.say("Sound off." if self.sounds.muted else "Sound on.")
 
     def say(self, words: str, seconds: float = 3.5) -> None:
         """Show a short notice on the chart."""
@@ -231,26 +494,71 @@ class App:
             self._windowed = (max(event.w, 800), max(event.h, 600))
         elif event.type == pygame.MOUSEMOTION:
             ui.mouse = self.cursor = event.pos
-            if self._drag:
+            self._by_pad = False
+            if self._drag and math.dist(event.pos, self._pressed_at) >= STILL:
                 self._drag_to(event.rel)
         elif event.type == pygame.WINDOWLEAVE:
             self.cursor = None
             if ui.active is None:       # else a slider let go outside would jump to its minimum
                 ui.mouse = (-1, -1)
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-            ui.mouse = ui.press = self.cursor = event.pos
+            ui.mouse = ui.press = self.cursor = self._pressed_at = event.pos
             ui.focus = None
-            if self.chart.rect.collidepoint(event.pos):
+            if self.tips.covers(event.pos):
+                pass                    # its buttons are controls like any other
+            elif self.chart.rect.collidepoint(event.pos):
                 self._drag = "chart"
             elif self._over_spectrum(event.pos):
                 self._drag = "spectrum"
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             ui.mouse = ui.release = event.pos
+            if self._drag == "chart" and math.dist(event.pos, self._pressed_at) < STILL:
+                self._click_chart(event.pos)
             self._drag = None
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+            if self.chart.rect.collidepoint(event.pos) and not self.chart.oblique and not self.external:
+                self.place_mark(self.chart.to_world(event.pos))
         elif event.type == pygame.MOUSEWHEEL:
             self._wheel(event.y)
+        elif event.type == pygame.DROPFILE and not self.external:
+            self.drop(event.file)
         elif event.type == pygame.KEYDOWN:
-            self._press_key(event)
+            if ui.typing is not None:
+                ui.type_key(event)
+            else:
+                self._press_key(event)
+        elif self.pad is not None:
+            self._press_pad(self.pad.handle(event))
+
+    def _click_chart(self, at) -> None:
+        if self.chart.oblique or not self.flying:
+            return
+        self.tips.finish()
+        self.fly_to(self.chart.to_world(at), then=bool(self._modifiers() & pygame.KMOD_SHIFT))
+
+    def _modifiers(self) -> int:
+        return 0 if self.offscreen else pygame.key.get_mods()
+
+    def _press_pad(self, meaning: str | None) -> None:
+        if meaning == "connected":
+            self.say(f"{self.pad.name}: the left stick flies.", 5)
+        elif meaning == "gone":
+            self.say("The gamepad is gone.")
+        elif meaning == "pause":
+            self._pause()
+        elif self.external:
+            return
+        elif meaning == "mark":
+            on_chart = self.cursor and self.chart.rect.collidepoint(self.cursor) and not self.chart.oblique
+            self.place_mark(self.chart.to_world(self.cursor) if on_chart else self.sim.navigator.estimate)
+        elif meaning == "bearing":
+            self.draw_bearing()
+        elif meaning == "report":
+            self.report()
+        elif meaning == "autopilot":
+            self.toggle_autopilot()
+        elif meaning == "new":
+            self.new_mission()
 
     def _over_spectrum(self, at) -> bool:
         return self.column_rect is not None and self.tab == "Receiver" and self.receiver.plot.collidepoint(at)
@@ -271,9 +579,26 @@ class App:
             self.chart.follow = self.chart.zoom == 1.0      # stay with the point under the cursor
         elif self._over_spectrum(self.cursor):
             self.receiver.zoom(self.cursor, 1.2 ** clicks)
+        else:
+            self.panel.scroll(clicks)
+
+    def _pause(self) -> None:
+        if self.recorder.cursor is not None or (self.over and not self.external):
+            self.recorder.toggle_play()
+        else:
+            self.paused = not self.paused
+
+    def toggle_autopilot(self) -> None:
+        if self.session.hunt:
+            self.say("In a hunt you fly. B ends the hunt.")
+            return
+        self.autopilot = not self.autopilot
+        self.session.route = []
+        self.say("The autopilot is flying." if self.autopilot else "You are flying. Click the map or use the arrow keys.")
 
     def _press_key(self, event) -> None:
-        key, chart, ui, sim = event.key, self.chart, self.ui, self.sim
+        key, chart, ui = event.key, self.chart, self.ui
+        command = event.mod & (pygame.KMOD_CTRL | pygame.KMOD_META)
         if key == pygame.K_TAB:
             ui.move_focus(-1 if event.mod & pygame.KMOD_SHIFT else 1)
         elif ui.focus is not None and key in (pygame.K_LEFT, pygame.K_RIGHT):
@@ -281,26 +606,24 @@ class App:
         elif ui.focus is not None and key in (pygame.K_RETURN, pygame.K_KP_ENTER):
             ui.key = "enter"
         elif key == pygame.K_ESCAPE:
-            if ui.focus is not None:
-                ui.focus = None
-            elif self.fullscreen:
-                self._toggle_fullscreen()
-        elif key == pygame.K_q and event.mod & (pygame.KMOD_CTRL | pygame.KMOD_META):
-            self.closed = True
+            self._escape()
+        elif command:
+            if key == pygame.K_q:
+                self.closed = True
+            elif key == pygame.K_s and not self.external:
+                self.save_flight()
+            elif key == pygame.K_g and not self.external:
+                self.make_gif()
         elif key in MOVES:
             ui.focus = None
-            if not self.external and self.recorder.cursor is None and sim.status == FLYING and self.autopilot:
-                self.autopilot = False
-                self.say("You are flying. P hands back to the autopilot.")
+            if self.flying:
+                self._take_over()
         elif key == pygame.K_SPACE:
-            if self.recorder.cursor is not None or (sim.status != FLYING and not self.external):
-                self.recorder.toggle_play()
-            else:
-                self.paused = not self.paused
+            self._pause()
         elif key == pygame.K_l:
             self.recorder.go_live()
-        elif key in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4):
-            self._open_tab(TABS[key - pygame.K_1])
+        elif pygame.K_1 <= key < pygame.K_1 + len(tabs_of(self)):
+            self._open_tab(tabs_of(self)[key - pygame.K_1])
         elif key in (pygame.K_q, pygame.K_t, pygame.K_h):
             self._open_tab({pygame.K_q: "Weather", pygame.K_t: "Setup", pygame.K_h: "Legend"}[key])
         elif key == pygame.K_i:
@@ -309,13 +632,16 @@ class App:
             self.receiver.ridges = not self.receiver.ridges
             self._open_tab("Receiver")
         elif key == pygame.K_k:
-            chart.survey = not chart.survey
-            self.say("The chart shows only what the drone has surveyed." if chart.survey else "The whole field is shown.")
+            if chart.blind:
+                self.say("In a hunt the chart fills in as you fly.")
+            else:
+                chart.survey = not chart.survey
+                self.say("The chart shows only what the drone has surveyed." if chart.survey else "The whole field is shown.")
         elif key == pygame.K_g:
             chart.debug = not chart.debug
         elif key == pygame.K_y:
             names = list(THEMES)
-            self.set_theme(names[(names.index(self._theme_key()) + 1) % len(names)])
+            self.set_theme(names[(names.index(self.theme_key()) + 1) % len(names)])
         elif key == pygame.K_f:
             chart.follow = True
         elif key in (pygame.K_0, pygame.K_HOME):
@@ -333,13 +659,42 @@ class App:
         elif not self.external:
             self._press_mission_key(key)
 
+    def _escape(self) -> None:
+        """Leave whatever is on top."""
+        if self.ui.focus is not None:
+            self.ui.focus = None
+        elif self.tips.active:
+            self.tips.finish()
+        elif self.watching:
+            self.close_flight()
+        elif self.session.route:
+            self.session.route = []
+        elif self.fullscreen:
+            self._toggle_fullscreen()
+
     def _press_mission_key(self, key) -> None:
         """Keys that change the mission, which an environment keeps to itself."""
         if key == pygame.K_n:
             self.new_mission()
+        elif key == pygame.K_z:
+            self.fly_again()
+        elif key == pygame.K_b:
+            self.set_hunt(not self._home.hunt)
+        elif key == pygame.K_x:
+            if self.cursor and self.chart.rect.collidepoint(self.cursor) and not self.chart.oblique:
+                self.place_mark(self.chart.to_world(self.cursor))
+        elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            self.report()
+        elif key == pygame.K_o:
+            self.draw_bearing()
+        elif key == pygame.K_v:
+            self.toggle_mute()
+        elif key == pygame.K_F1:
+            self.tips.start()
         elif key == pygame.K_p:
-            self.autopilot = not self.autopilot
-            self.say("The autopilot is flying." if self.autopilot else "You are flying. Use the arrow keys.")
+            self.toggle_autopilot()
+        elif self.watching:
+            pass                        # the settings belong to the saved flight
         elif key in (pygame.K_e, pygame.K_c, pygame.K_u):
             self.apply_preset({pygame.K_e: "Easy", pygame.K_c: "Challenging", pygame.K_u: "Custom"}[key])
         elif key == pygame.K_j:
@@ -359,9 +714,6 @@ class App:
                 self._windowed = self._fit_to_desktop(FULL_SIZE)
                 self._open_window()
 
-    def _theme_key(self) -> str:
-        return next(key for key, theme in THEMES.items() if theme is self.theme)
-
     def _toggle_fullscreen(self) -> None:
         self.fullscreen = not self.fullscreen
         self._open_window()
@@ -376,9 +728,16 @@ class App:
             self.say(f"The picture was not saved: {problem}", 8)
 
     # -- time ---------------------------------------------------------------------------
-    def manual_heading(self):
-        """The direction of the keys held down, or None."""
-        if self.offscreen or self.ui.focus is not None:
+    def _take_over(self) -> None:
+        if self.autopilot:
+            self.autopilot = False
+            self.say("You are flying. P hands back to the autopilot.")
+        self.session.route = []
+        self.tips.finish()
+
+    def steering(self) -> tuple[float, float] | None:
+        """``(heading, throttle)`` from the keys held down or the gamepad, None without either."""
+        if self.offscreen or self.ui.focus is not None or self.ui.typing is not None:
             return None
         held = pygame.key.get_pressed()
         x = y = 0
@@ -386,30 +745,72 @@ class App:
             if held[key]:
                 x, y = x + dx, y + dy
         x, y = np.sign(x), np.sign(y)
-        return math.atan2(y, x) if x or y else None
+        if x or y:
+            return math.atan2(y, x), 1.0
+        return self.pad.stick() if self.pad else None
+
+    def _move_crosshair(self, dt: float) -> None:
+        dx, dy = self.pad.cursor()
+        if dx or dy:
+            rect = self.chart.rect
+            x, y = self.cursor if self.cursor and rect.collidepoint(self.cursor) else self.chart.to_screen(self.sim.position)
+            reach = 0.6 * rect.width * dt
+            self.cursor = (min(max(x + dx * reach, rect.left), rect.right - 1), min(max(y + dy * reach, rect.top), rect.bottom - 1))
+            self._by_pad = True
 
     def update(self, dt: float) -> None:
         """Let ``dt`` seconds of real time pass."""
         self._dt = dt
         self.now += dt
         self.recorder.advance(dt * self.speed)
-        if self.external or self.paused or self.recorder.cursor is not None or self.sim.status != FLYING:
+        if self._movie:
+            self._watch_movie()
+        if self.pad:
+            self._move_crosshair(dt)
+        if self.paused or self.tips.active or not self.flying:
             return
-        if not self.offscreen:
-            self.sim.precision = bool(pygame.key.get_mods() & pygame.KMOD_SHIFT) and self.ui.focus is None
-        manual = self.manual_heading()
+        session, sim = self.session, self.sim
+        sim.precision = bool(self._modifiers() & pygame.KMOD_SHIFT) and self.ui.focus is None and not session.route
+        steer = self.steering()
+        if steer and (self.autopilot or session.route):
+            self._take_over()
         # A stall must not turn into a burst: at most a tenth of a second is made up.
         self._owed += min(dt, 0.1) * self.speed
-        while self._owed >= TICK and self.sim.status == FLYING:
+        while self._owed >= TICK and sim.status == FLYING:
             self._owed -= TICK
-            if self.autopilot and self._step % RECORD_EVERY == 0:
-                self._course = self.sim.autopilot_heading()
-            event = self.sim.advance(TICK, self._course if self.autopilot else manual)
+            heading, throttle = self._course_now(steer)
+            event = sim.advance(TICK, heading, throttle)
+            if self.autopilot:
+                session.by_autopilot += TICK
+            else:
+                session.by_hand += TICK
             self._step += 1
             if self._step % RECORD_EVERY == 0 or event:
                 self._record()
-        if self.sim.status != FLYING:
+            if event == "collision" and self.sounds:
+                self.sounds.bump()
+        if sim.status != FLYING:
             self._finish_mission()
+        elif self.sounds:
+            self.sounds.listen(self.now, float(self.recorder.levels[-1]), sim.navigator.status)
+
+    def _course_now(self, steer) -> tuple[float | None, float]:
+        """Where to fly in the next step: by hand, along the route or as the autopilot likes."""
+        decide = self._step % RECORD_EVERY == 0
+        if self.autopilot:
+            if decide:
+                self._course = self.sim.autopilot_heading()
+            return self._course, 1.0
+        if steer:
+            return steer
+        route = self.session.route
+        if route:
+            if decide:
+                self._course = self.sim.heading_to(route[0])
+                if self._course is None:
+                    route.pop(0)
+            return self._course, 1.0
+        return None, 1.0
 
     # -- drawing ----------------------------------------------------------------------------
     def _telemetry(self, reading):
@@ -425,7 +826,7 @@ class App:
         if recorder.cursor is not None:
             return recorder.interpolated()
         last = recorder.readings[-1]
-        if self.external:
+        if self.external or self.watching:
             return last
         sim = self.sim
         return replace(last, position=sim.position.copy(), estimate=sim.navigator.estimate.copy(),
@@ -435,26 +836,36 @@ class App:
     def draw(self) -> None:
         self._lay_out()
         started = time.perf_counter()
-        target, theme, recorder = self.window, self.theme, self.recorder
+        target, theme, recorder, chart, session = self.window, self.theme, self.recorder, self.chart, self.session
         target.fill(theme.paper)
         moment = self._shown_reading()
         # While time passes the numbers change three times a second, or nobody could read them.
-        still = not recorder.playing if recorder.cursor is not None else self.sim.status != FLYING or self.cut_short
+        still = not recorder.playing if recorder.cursor is not None else self.over
         steady = recorder.reading if still else recorder.held(0.3)
 
-        self.chart.track, self.chart.estimates = recorder.track(moment)
-        self.chart.turning = self._drag == "chart" and self.chart.oblique
-        cursor = self.cursor if not self._drag else None
-        self.chart.draw(target, moment, self.now, cursor)
+        chart.track, chart.estimates = recorder.track(moment)
+        chart.turning = self._drag == "chart" and chart.oblique
+        chart.blind = session.hunt and not self.over
+        chart.route, chart.mark, chart.bearings = session.route, session.mark, session.bearings
+        chart.rival = None
+        if self.rival:
+            seconds = moment.time if recorder.cursor is not None or not self.over else math.inf
+            chart.rival = (*self.rival.place(seconds), self.rival_name())
+        chart.crosshair = self._by_pad
+        cursor = self.cursor if not self._drag and not self.tips.covers(self.cursor) else None
+        chart.draw(target, moment, self.now, cursor)
         if self.column_rect:
             self.panel.draw(target, self.column_rect, steady, self._telemetry(recorder.reading if still else None))
         else:
             self.panel.draw_headline(target, self.top_rect, steady)
-        speed = recorder.draw(target, self.strip_rect, self.edges, self.ui, None if self.external else self.speed,
-                              self.sim.status != FLYING or self.cut_short)
+        speed = recorder.draw(target, self.strip_rect, self.edges, self.ui,
+                              None if self.external or self.watching else self.speed, self.over, self.bare, self.rival)
         if speed:
             self.speed = speed
-        self._draw_notice(target, moment)
+        self.panel.draw_number(target, self.strip_rect, self.edges)
+        if not self.bare:
+            self._draw_notice(target, moment)
+            self.tips.draw(target, self, moment)
         self.ui.end_frame()
         self._times.append(time.perf_counter() - started)
 
@@ -463,9 +874,12 @@ class App:
         lines = []
         if self.paused and self.recorder.cursor is None:
             lines.append("Paused. Space resumes.")
+        elif self.watching:
+            lines.append(f"A saved flight: {self.pilot.lower() if self.pilot == 'You' else 'the ' + self.pilot.lower()} flew it.")
         elif self.recorder.cursor is not None:
-            over = self.sim.status != FLYING or self.cut_short
-            lines.append("Replay. The mission is over." if over else "Looking back. The live flight waits.")
+            lines.append("Replay. The mission is over." if self.over else "Looking back. The live flight waits.")
+        if self._movie:
+            lines.append("Making the GIF. You can go on flying.")
         if self.now < self._notice_until:
             lines.append(self._notice)
         if self.timing:
@@ -544,39 +958,29 @@ class App:
     def close(self) -> None:
         self.closed = True
         self.chart.close()
+        if self.sounds:
+            self.sounds.close()
+        if self.pad:
+            self.pad.close()
+            self.pad = None
         if self in self.open_windows:
             self.open_windows.remove(self)
             if not self.open_windows and pygame.display.get_init():
                 pygame.display.quit()
 
-    # -- preferences -------------------------------------------------------------------------
-    @staticmethod
-    def _load_preferences() -> dict:
-        """What the user chose last time; anything unreadable is ignored."""
-        try:
-            stored = json.loads((data_folder() / "preferences.json").read_text())
-        except (OSError, ValueError):
-            return {}
-        if not isinstance(stored, dict):
-            return {}
-        good = {}
-        if stored.get("theme") in (*THEMES, *ALIASES):      # tuples: a list here must not raise
-            good["theme"] = stored["theme"]
-        if stored.get("unit") in tuple(UNITS):
-            good["unit"] = stored["unit"]
-        if isinstance(stored.get("animate"), bool):
-            good["animate"] = stored["animate"]
-        steps = [s / UNITS[good.get("unit", "m")] for s in GRID_CHOICES[good.get("unit", "m")]]
-        if isinstance(stored.get("grid_step"), (int, float)):
-            good["grid_step"] = next((s for s in steps if abs(s - stored["grid_step"]) < 1e-6 * s), 0.0)
-        return good
-
     def _save_preferences(self) -> None:
-        folder = data_folder()
-        chosen = {"theme": self._theme_key(), "unit": self.chart.unit, "animate": self.chart.animate,
-                  "grid_step": self.chart.grid_step}
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / "preferences.json").write_text(json.dumps(chosen, indent=2) + "\n")
-        except OSError as problem:
-            print(f"Preferences were not saved: {problem}")
+        chosen = {"theme": self.theme_key(), "unit": self.chart.unit, "animate": self.chart.animate,
+                  "grid_step": self.chart.grid_step, "text_size": self.text_size, "tab": self.tab,
+                  "hunt": self._home.hunt, "tips_seen": not self.tips.active,
+                  "volume": self.sounds.volume if self.sounds else 0.5,
+                  "muted": self.sounds.muted if self.sounds else False}
+        before = preferences.load()
+        if self._remember:
+            chosen["mission"] = preferences.mission_settings(self._home.sim)
+        elif "mission" in before:
+            chosen["mission"] = before["mission"]
+        if not self.compact:
+            chosen["window"] = list(self._windowed)
+        elif "window" in before:
+            chosen["window"] = list(before["window"])
+        preferences.save(chosen)

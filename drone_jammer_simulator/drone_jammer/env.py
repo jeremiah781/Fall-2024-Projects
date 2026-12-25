@@ -15,6 +15,7 @@ import numpy as np
 from gymnasium import spaces
 
 from .config import JAMMER_KINDS, Config
+from .flight import Flight
 from .gui.theme import get_theme
 from .radio import OBS_FRAMES, OBS_MAX_HZ, OBS_WINDOW, observation_spectrogram
 from .simulation import FLYING, NO_TIME, Simulation
@@ -117,7 +118,8 @@ class DroneJammerEnv(gym.Env):
         if seed is None:                    # a seed given to the constructor counts once
             seed = first
         super().reset(seed=None if seed is None else int(seed))     # NumPy integers are fine too
-        self.sim.reset(self.np_random)
+        self.sim.reset(self.np_random, None if seed is None else int(seed))
+        self._readings: list = []           # of this episode, for save_flight
         self.steps_taken, self.score, self._intrinsic_total = 0, 0.0, 0.0
         self._visits: Counter = Counter()
         self._episode_over = False
@@ -169,6 +171,20 @@ class DroneJammerEnv(gym.Env):
         self._app.cut_short = self._episode_over and self.sim.status == FLYING and self.steps_taken > 0
         return self._app.show_step()
 
+    def save_flight(self, path) -> Path:
+        """Write the episode so far to a file the window can replay and compare with.
+
+        ``python -m drone_jammer flight.flight`` opens it.
+        """
+        if not self.steps_taken:
+            raise RuntimeError("There is no flight to save yet. Call reset() and step() first.")
+        return Flight.of(self.sim, self._readings, "Agent", cut_short=self.sim.status == FLYING).save(path)
+
+    @property
+    def window_closed(self) -> bool:
+        """The person watching has closed the window.  The environment goes on without it."""
+        return self._app is not None and self._app.closed
+
     def close(self):
         if self.steps_taken and not self._episode_over:
             self._finish({}, "cut short")
@@ -201,6 +217,7 @@ class DroneJammerEnv(gym.Env):
     def _observe(self):
         sim, size = self.sim, self.config.world.size
         reading = sim.reading()
+        self._readings.append(reading)
         frame = sim.telemetry(reading)
         spectrogram = observation_spectrogram(sim.link, frame.signal)
         drone = sim.position if self.reveal_state else reading.estimate

@@ -10,49 +10,62 @@ import pygame.gfxdraw
 from ..config import JAMMER_KINDS, PRESETS, WEATHER_PARAMS, WEATHER_STATES
 from ..field import weather_loss_db
 from ..radio import jam_to_signal_limit
-from ..simulation import CAPTURED, FLYING, NO_ENERGY
+from ..simulation import CAPTURED, CLOSE_ENOUGH, FLYING, NO_ENERGY, REPORTED
 from . import symbols
 from .draw import dashes, polygon, polyline, stroke
+from .preferences import TEXT_SIZES
+from .record_tab import RecordTab
 from .recorder import clock_text
 from .theme import THEMES, mix
-from .units import UNITS, say_distance
+from .units import GRID_CHOICES, UNITS, say_distance
 
-TABS = ("Receiver", "Weather", "Setup", "Legend")
-GRID_CHOICES = {"m": (50, 100, 250), "km": (0.05, 0.1, 0.25), "ft": (200, 500, 1000), "NM": (0.05, 0.1, 0.25)}
-VIEW_KEYS = (
-    ("Space", "Pause, or play the replay"),
-    ("L", "Return to live"),
-    ("1  2  3  4", "Open a tab"),
-    ("I", "Map or block view"),
-    ("R", "Spectrogram or ridges"),
-    ("K", "Only surveyed ground"),
-    ("G", "Physics geometry"),
-    ("Y", "Next colour theme"),
-    ("+  −  0", "Zoom in, out, whole field"),
-    ("F", "Keep the drone in view"),
-    ("Tab, Enter", "Use the controls by keyboard"),
-    ("F11  F12", "Full screen, save a picture"),
-    ("M", "Frame timing"),
-    ("Ctrl+Q", "Close the window"),
-)
 MISSION_KEYS = (            # an environment keeps these to itself
-    ("Arrows, W A S D", "Fly the drone yourself"),
+    ("Click", "Fly there; with Shift, afterwards"),
+    ("Arrows, W A S D", "Fly by hand; Shift is slow"),
     ("P", "Autopilot on or off"),
-    ("Shift", "Fly at half speed"),
-    ("N", "New mission"),
+    ("B", "Start or end a hunt"),
+    ("Right-click, X", "Mark the jammer in a hunt"),
+    ("O", "Rule a bearing line"),
+    ("Enter", "Report the mark"),
+    ("N  Z", "New mission, same again"),
     (",  .", "Slower, faster"),
     ("E  C  U", "Easy, Challenging, Custom"),
     ("J", "Next jammer waveform"),
+    ("V  F1", "Sound, show the tips"),
+    ("Ctrl+S  Ctrl+G", "Save the flight, make a GIF"),
 )
+VIEW_KEYS = (
+    ("Space  L", "Pause or replay, back to live"),
+    ("Wheel  +  −  0", "Zoom in, out, whole field"),
+    ("F", "Keep the drone in view"),
+    ("I", "Map or block view"),
+    ("K  G", "Surveyed ground, geometry"),
+    ("1 to 5", "Open a tab"),
+    ("R", "Spectrogram or ridges"),
+    ("Y", "Next colour theme"),
+    ("Tab, Enter", "Use controls by keyboard"),
+    ("F11  F12  M", "Full screen, picture, timing"),
+    ("Esc  Ctrl+Q", "Leave, close the window"),
+)
+
+
+def tabs_of(app) -> tuple:
+    """An environment's window has no record of missions."""
+    return ("Receiver", "Weather", "Setup", "Legend") if app.external else ("Receiver", "Weather", "Setup", "Record", "Legend")
 
 
 def headline(app, reading) -> tuple[str, str, bool]:
     """``(title, sentence, alarm)`` for the state the drone is in."""
     sim, unit = app.sim, app.chart.unit
-    if app.recorder.cursor is None and (sim.status != FLYING or app.cut_short):
+    if app.recorder.cursor is None and app.over:
         flown = f"{clock_text(sim.time)} and {say_distance(sim.distance_flown, unit)} of flying"
-        score = f"Score {sim.score():.0f}, best {app.best_score:.0f}." if app.missions_flown > 1 else \
-            f"Score {sim.score():.0f}."
+        points = sim.hunt_score() if app.session.hunt else sim.score()
+        score = f"Hunt score {points:.0f} of 100" if app.session.hunt else f"Score {points:.0f}"
+        score += "." if app.watching or app.previous_best is None else f", best {max(points, app.previous_best):.0f}."
+        if sim.status == REPORTED:
+            off = say_distance(sim.guess_error, unit)
+            title = f"Found, {off} off" if sim.guess_error <= CLOSE_ENOUGH else f"Missed by {off}"
+            return title, f"{score} It took {flown}.", False
         away = say_distance(sim.distance, unit)
         if sim.status == CAPTURED:
             left = f", {sim.energy:.0f} % battery left" if sim.config.world.use_energy else ""
@@ -60,6 +73,15 @@ def headline(app, reading) -> tuple[str, str, bool]:
         if sim.status == NO_ENERGY:
             return "Battery empty", f"{score} It came down {away} short of the jammer after {flown}.", False
         return ("Out of steps" if sim.status == FLYING else "Out of time"), f"{score} The jammer was still {away} away.", False
+    if app.chart.blind and app.recorder.cursor is None:
+        title = {"lost": "GPS lost", "degraded": "GPS weakening"}.get(reading.gps, "GPS locked")
+        mark = app.session.mark
+        if mark is None:
+            words = "Click to fly, press O for a bearing line, right-click to mark the jammer."
+        else:
+            gap = float(np.linalg.norm(mark - reading.estimate))
+            words = f"Your mark is {say_distance(gap, unit)} from the drone. Enter reports it."
+        return title, words, reading.gps == "lost"
     off = say_distance(max(reading.fix_error, 1), unit)
     if reading.gps == "lost":
         return "GPS lost", f"Dead reckoning puts the drone about {off} from where it really is.", True
@@ -73,11 +95,22 @@ class Panel:
 
     def __init__(self, app):
         self.app = app
+        self.record = RecordTab(app)
+        self.legend_page = "Symbols"
+        self._tall = 30             # px, height of a control in the forms
+
+    def scroll(self, clicks: float) -> None:
+        if self.app.tab == "Record" and self.app.column_rect:
+            self.record.scroll(clicks)
 
     def draw(self, target, rect, reading, frame) -> None:
         pen = self.app.pen
+        if self.app.tab not in tabs_of(self.app):
+            self.app.tab = "Receiver"
         y = self.draw_headline(target, rect, reading)
-        y = self._draw_gauges(target, pygame.Rect(rect.x, y + pen.px(16), rect.width, 0), reading, frame)
+        # With large text there is no room for both, and a list or a form needs it more.
+        if self.app.tab == "Receiver" or rect.height >= pen.px(780):
+            y = self._draw_gauges(target, pygame.Rect(rect.x, y + pen.px(16), rect.width, 0), reading, frame)
         y = self._draw_tabs(target, pygame.Rect(rect.x, y + pen.px(14), rect.width, pen.px(34)))
         body = pygame.Rect(rect.x, y + pen.px(16), rect.width, rect.bottom - y - pen.px(16))
         tab = self.app.tab
@@ -85,11 +118,13 @@ class Panel:
             self.app.receiver.unit = self.app.chart.unit
             self.app.receiver.draw(target, body, frame, reading, self.app.cursor)
         elif tab == "Weather":
-            self.app.ui.locked = self.app.external or self.app.recorder.cursor is not None
+            self.app.ui.locked = self.app.external or self.app.watching or self.app.recorder.cursor is not None
             self._draw_weather(target, body, reading)
             self.app.ui.locked = False
         elif tab == "Setup":
             self._draw_setup(target, body)
+        elif tab == "Record":
+            self.record.draw(target, body)
         else:
             self._draw_legend(target, body)
 
@@ -98,15 +133,45 @@ class Panel:
         app, pen, ui, theme = self.app, self.app.pen, self.app.ui, self.app.theme
         title, sentence, alarm = headline(app, reading)
         pen.text(target, title, (rect.x, rect.y - pen.px(4)), "title", theme.jam if alarm else theme.ink)
-        if not app.external:
+        if not (app.external or app.bare):
             button = pygame.Rect(rect.right - pen.px(130), rect.y, pen.px(130), pen.px(32))
-            if ui.button(target, "new", button, "New mission", chosen=app.sim.status != FLYING and app.recorder.cursor is None):
-                app.new_mission()
-            box = pygame.Rect(button.x - pen.px(124), rect.y, pen.px(104), pen.px(32))
-            app.autopilot = ui.tick_box(target, "autopilot", box, "Autopilot", app.autopilot)
+            beside = pygame.Rect(button.x - pen.px(124), rect.y, pen.px(104), pen.px(32))
+            if app.watching:
+                if ui.button(target, "close", button, "Close flight"):
+                    app.close_flight()
+            else:
+                if ui.button(target, "new", button, "New mission", chosen=app.over and app.recorder.cursor is None):
+                    app.new_mission()
+                elif app.session.hunt:
+                    if app.flying:
+                        ui.locked = app.session.mark is None
+                        if ui.button(target, "report", beside.move(pen.px(10), 0), "Report", chosen=not ui.locked):
+                            app.report()
+                        ui.locked = False
+                elif ui.tick_box(target, "autopilot", beside, "Autopilot", app.autopilot) != app.autopilot:
+                    app.toggle_autopilot()
         y = rect.y + pen.px(40)
         pen.text(target, pen.fit(sentence, "body", rect.width), (rect.x, y), "body", theme.quiet)
         return y + pen.height("body")
+
+    def draw_number(self, target, strip, edges) -> None:
+        """The number of the mission, under the battery and the clock.  Type another to fly it."""
+        app, pen, ui, theme = self.app, self.app.pen, self.app.ui, self.app.theme
+        y, right = strip.y + pen.px(16) + 2 * pen.px(34) + pen.px(2), edges[1]
+        if app.external and app.sim.number is None:
+            return
+        pen.text(target, "Mission", (right - pen.px(214), y + pen.px(11)), "body", theme.quiet, "midleft")
+        if app.external or app.watching or app.bare:
+            number = "without a number" if app.sim.number is None else str(app.sim.number)
+            pen.text(target, number, (right, y + pen.px(11)), "strong", theme.ink, "midright")
+            return
+        if ui.typing == "number":
+            pen.text(target, "Enter flies it", (right - pen.px(104), y + pen.px(11)), "note", theme.quiet, "midright")
+        box = pygame.Rect(right - pen.px(94), y, pen.px(94), pen.px(23))
+        entered = ui.number_field(target, "number", box, app.sim.number)
+        if entered is not None:
+            app.new_mission(entered)
+            app.say(f"Mission {entered}.")
 
     # -- gauges ---------------------------------------------------------------------
     def _draw_gauges(self, target, rect, reading, frame) -> int:
@@ -162,8 +227,10 @@ class Panel:
         app, pen, ui, theme = self.app, self.app.pen, self.app.ui, self.app.theme
         pygame.draw.line(target, theme.ink, (rect.x, rect.bottom), (rect.right, rect.bottom))
         x = rect.x
-        for name in TABS:
-            tab = pygame.Rect(x, rect.y, pen.width(name, "strong") + pen.px(36), rect.height)
+        names = tabs_of(app)
+        slack = min(pen.px(36), (rect.width - sum(pen.width(name, "strong") for name in names)) // len(names))
+        for name in names:
+            tab = pygame.Rect(x, rect.y, pen.width(name, "strong") + slack, rect.height)
             over, clicked = ui.control(("tab", name), tab.inflate(-6, -6), target)
             if clicked:
                 app.tab = name
@@ -181,10 +248,10 @@ class Panel:
     # -- rows of controls --------------------------------------------------------------
     def _row(self, target, rect, y, label):
         """Print a label and return the space for its control."""
-        pen = self.app.pen
-        pen.text(target, label, (rect.x, y + pen.px(15)), "body", self.app.theme.quiet, "midleft")
+        pen, tall = self.app.pen, self._tall
+        pen.text(target, label, (rect.x, y + tall // 2), "body", self.app.theme.quiet, "midleft")
         left = rect.x + max(pen.px(150), pen.width(label, "body") + pen.px(12))
-        return pygame.Rect(left, y, rect.right - left, pen.px(30))
+        return pygame.Rect(left, y, rect.right - left, tall)
 
     def _slide(self, target, rect, y, label, value, low, high, step, words, live=None):
         pen = self.app.pen
@@ -209,11 +276,15 @@ class Panel:
                 if weather.automatic else "Held until you choose Forecast. The dot shows conditions on their way.")
         if past:
             note = f"Conditions at {clock_text(reading.time)}. Return to live to change them."
+        elif app.watching:
+            note = "Conditions at the end of the saved flight."
         elif app.external:
             note = "Set by the environment."
         y = row.bottom + pen.px(8)
         pen.text(target, pen.fit(note, "note", rect.width), (rect.x, y), "note", theme.quiet)
         y += pen.px(28)
+        line = min(pen.px(33), (rect.bottom - y - pen.px(124)) // len(WEATHER_PARAMS))
+        self._tall = min(pen.px(30), line - 2)
         for name, (label, low, high, unit) in WEATHER_PARAMS.items():
             live = reading.weather[name]
             value = live if past else weather.target[name]
@@ -228,7 +299,7 @@ class Panel:
             changed = self._slide(target, rect, y, label, value, low, high, step, words, None if past else live)
             if changed is not None:
                 weather.set_target(name, (math.pi / 2 - changed) % (2 * math.pi) if name == "wind_direction" else changed)
-            y += pen.px(33)
+            y += line
         self._draw_effects(target, pygame.Rect(rect.x, y + pen.px(12), rect.width, rect.bottom - y), reading)
 
     def _draw_effects(self, target, rect, reading) -> None:
@@ -262,13 +333,23 @@ class Panel:
         app, pen, ui = self.app, self.app.pen, self.app.ui
         sim, chart = app.sim, app.chart
         world, radio = sim.config.world, sim.config.radio
-        line, y = pen.px(35), rect.y
-        if app.external:
-            note = pen.text(target, "The mission is set by the environment. The chart is yours.", (rect.x, y), "note",
-                            app.theme.quiet)
-            y = note.bottom + pen.px(8)
-        ui.locked = app.external
+        y, apart = rect.y, pen.px(10)       # the second is the space around a rule
+        if app.external or app.watching:
+            words = "The mission is set by the environment. The chart is yours." if app.external else \
+                "These are the settings of the saved flight. The chart is yours."
+            note = pen.text(target, pen.fit(words, "note", rect.width), (rect.x, y), "note", app.theme.quiet)
+            y = note.bottom + pen.px(6)
+        line = min(pen.px(35), (rect.bottom - y - 2 * apart) // 16)
+        self._tall = min(pen.px(30), line - 3)
+        ui.locked = app.external or app.watching
 
+        if not app.external:
+            game = "Hunt the jammer" if app.session.hunt else "Free flight"
+            picked = ui.choice(target, "game", self._row(target, rect, y, "Game"), ("Free flight", "Hunt the jammer"), game)
+            if picked and picked != game:
+                app.set_hunt(picked == "Hunt the jammer")
+                return                      # everything below belongs to the last mission
+            y += line
         picked = ui.choice(target, "preset", self._row(target, rect, y, "Difficulty"), tuple(PRESETS), sim.preset)
         if picked:
             app.apply_preset(picked)
@@ -288,7 +369,7 @@ class Panel:
                                        "Battery", world.use_energy)
         world.use_time = ui.tick_box(target, "time", pygame.Rect(space.x + half, y, half, space.height),
                                      f"{clock_text(world.mission_time_limit)} minutes", world.use_time)
-        y += line + self._rule(target, rect, y + line)
+        y = self._rule(target, rect, y + line, apart)
 
         value = self._slide(target, rect, y, "Jammer power", radio.jammer_eirp_dbm, -15, 25, 1,
                             f"{radio.jammer_eirp_dbm:+.0f} dBm")
@@ -311,13 +392,17 @@ class Panel:
         if value is not None and value * 1e3 != radio.carrier_freq:
             radio.carrier_freq = value * 1e3
             app.retune()
-        y += line + self._rule(target, rect, y + line)
+        y = self._rule(target, rect, y + line, apart)
 
         ui.locked = False
         names = {theme.name: key for key, theme in THEMES.items()}
         picked = ui.choice(target, "theme", self._row(target, rect, y, "Colours"), tuple(names), app.theme.name)
         if picked:
             app.set_theme(names[picked])
+        y += line
+        picked = ui.choice(target, "text", self._row(target, rect, y, "Text size"), tuple(TEXT_SIZES), app.text_size)
+        if picked:
+            app.text_size = picked
         y += line
         picked = ui.choice(target, "unit", self._row(target, rect, y, "Distance in"), tuple(UNITS), chart.unit)
         if picked:
@@ -329,33 +414,69 @@ class Panel:
         if picked:
             chart.grid_step = steps[picked]
         y += line
+        if not app.external:
+            y = self._draw_sound(target, rect, y, line)
         space = self._row(target, rect, y, "Show")
         half = max(half, pen.width("Only surveyed ground") + pen.px(40))
         for i, (label, name) in enumerate((("Block view", "oblique"), ("Weather in motion", "animate"),
                                            ("Only surveyed ground", "survey"), ("Physics geometry", "debug"))):
-            box = pygame.Rect(space.x + (i % 2) * half, y + (i // 2) * pen.px(30), half, space.height)
-            setattr(chart, name, ui.tick_box(target, name, box, label, getattr(chart, name)))
+            box = pygame.Rect(space.x + (i % 2) * half, y + (i // 2) * (line - 3), half, space.height)
+            if name == "survey" and chart.blind:        # part of the hunt, so not a choice
+                ui.locked = True
+                ui.tick_box(target, name, box, label, True)
+                ui.locked = False
+            else:
+                setattr(chart, name, ui.tick_box(target, name, box, label, getattr(chart, name)))
 
-    def _rule(self, target, rect, y) -> int:
-        pen = self.app.pen
-        pygame.draw.line(target, self.app.theme.rule, (rect.x, y + pen.px(5)), (rect.right, y + pen.px(5)))
-        return pen.px(12)
+    def _draw_sound(self, target, rect, y, line) -> int:
+        app, sounds = self.app, self.app.sounds
+        self.app.ui.locked = silent = not (sounds and sounds.available)
+        volume = 0.0 if silent or sounds.muted else sounds.volume
+        words = "No device" if silent else "Off" if not volume else f"{100 * volume:.0f} %"
+        value = self._slide(target, rect, y, "Sound", 100 * volume, 0, 100, 10, words)
+        self.app.ui.locked = False
+        if value is not None and app.sounds:
+            app.sounds.muted = value == 0
+            app.sounds.volume = value / 100 if value else app.sounds.volume
+        return y + line
+
+    def _rule(self, target, rect, y, apart) -> int:
+        """A line across the form.  Returns where the next row begins."""
+        pygame.draw.line(target, self.app.theme.rule, (rect.x, y + apart // 2 - 2), (rect.right, y + apart // 2 - 2))
+        return y + apart
 
     # -- legend -------------------------------------------------------------------------
     def _draw_legend(self, target, rect) -> None:
-        pen, theme = self.app.pen, self.app.theme
+        pen, ui = self.app.pen, self.app.ui
         entries = (
             ("Drone", self._show_drone), ("Where it thinks it is", self._show_belief),
             ("Path flown and believed", self._show_paths), ("Compass, 3 means 030°", self._show_compass),
             ("Jammer", self._show_jammer), ("Bearing of the signal", self._show_bearing),
             ("Edge of usable GPS", self._show_limit), ("Height lines, every 5 dB", self._show_contours),
             ("Obstacle, blocks radio", self._show_obstacle), ("Moving obstacle", self._show_moving),
-            ("Rain and wind", self._show_weather), ("Wind, 8 m/s to 090°", self._show_barb))
+            ("Rain and wind", self._show_weather), ("Wind, 8 m/s to 090°", self._show_barb),
+            ("Route", self._show_route), ("Your mark in a hunt", self._show_mark))
         keys = VIEW_KEYS if self.app.external else MISSION_KEYS + VIEW_KEYS
-        wide = rect.width >= pen.px(640)        # else the keys go below, and the symbols in two columns
-        rows = 12 if wide else 6
-        step = min(pen.px(46), rect.height // (rows if wide else rows + 10))
-        column = rect.width * 50 // 100
+        if self.app.external:
+            entries = entries[:-2]
+        key_step, wide = pen.height("body") + 1, rect.width >= pen.px(640)
+        if wide and rect.height >= len(keys) * key_step:
+            half = rect.width * 47 // 100
+            self._draw_symbols(target, pygame.Rect(rect.x, rect.y, half, rect.height), entries, 1)
+            self._draw_keys(target, pygame.Rect(rect.x + half, rect.y, rect.width - half, rect.height), keys)
+            return
+        row = pygame.Rect(rect.x, rect.y, min(rect.width, pen.px(300)), pen.px(30))
+        self.legend_page = ui.choice(target, "page", row, ("Symbols", "Keys"), self.legend_page) or self.legend_page
+        below = pygame.Rect(rect.x, row.bottom + pen.px(10), rect.width, rect.bottom - row.bottom - pen.px(10))
+        if self.legend_page == "Symbols":
+            self._draw_symbols(target, below, entries, 2)
+        else:
+            self._draw_keys(target, below, keys)
+
+    def _draw_symbols(self, target, rect, entries, columns) -> None:
+        pen, theme = self.app.pen, self.app.theme
+        rows = math.ceil(len(entries) / columns)
+        step, column = min(pen.px(42), rect.height // rows), rect.width // columns
         box = pygame.Rect(0, 0, pen.px(52), min(pen.px(36), step - 2))
         for i, (words, show) in enumerate(entries):
             box.topleft = rect.x + (i // rows) * column, rect.y + (i % rows) * step
@@ -363,17 +484,26 @@ class Panel:
             target.set_clip(box)
             show(target, *box.center)
             target.set_clip(None)
-            room = column - box.width - pen.px(24)
+            room = column - box.width - pen.px(18)
             pen.text(target, pen.fit(words, "body", room), (box.right + pen.px(12), box.centery), "body", theme.ink, "midleft")
 
-        x, y = (rect.x + column, rect.y) if wide else (rect.x, rect.y + rows * step + pen.px(8))
-        gap = min(pen.px(26), (rect.bottom - y) // len(keys))
-        key_width = max(pen.width(key, "strong") for key, _ in keys) + pen.px(16)
+    def _draw_keys(self, target, rect, keys) -> None:
+        pen, theme = self.app.pen, self.app.theme
+        gap = min(pen.px(26), rect.height // len(keys))
+        key_width = max(pen.width(key, "strong") for key, _ in keys) + pen.px(14)
         for i, (key, words) in enumerate(keys):
-            at = y + gap // 2 + i * gap
-            pen.text(target, key, (x, at), "strong", theme.ink, "midleft")
-            pen.text(target, pen.fit(words, "body", rect.right - x - key_width), (x + key_width, at), "body",
+            y = rect.y + gap // 2 + i * gap
+            pen.text(target, key, (rect.x, y), "strong", theme.ink, "midleft")
+            pen.text(target, pen.fit(words, "body", rect.width - key_width), (rect.x + key_width, y), "body",
                      theme.quiet, "midleft")
+
+    def _show_route(self, target, x, y) -> None:
+        pen, theme = self.app.pen, self.app.theme
+        dashes(target, theme.nav, [(x - pen.px(24), y), (x + pen.px(8), y)], 6 * pen.scale, 4 * pen.scale, 1.8 * pen.scale)
+        symbols.waypoint(pen, target, (x + pen.px(12), y), theme.nav, theme.paper)
+
+    def _show_mark(self, target, x, y) -> None:
+        symbols.mark(self.app.pen, target, (x, y), self.app.theme.nav, self.app.theme.paper, 30)
 
     def _show_drone(self, target, x, y) -> None:
         symbols.drone(self.app.pen, target, (x, y), math.pi / 2, self.app.theme.nav, self.app.theme.paper)

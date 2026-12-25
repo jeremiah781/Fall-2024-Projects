@@ -19,6 +19,9 @@ class Ui:
         self.active = None                      # control being held
         self.focus = None                       # control with the keyboard
         self.key = None                         # 'left', 'right' or 'enter'
+        self.typing = None                      # the number field being filled in
+        self.text = ""
+        self._entered = None
         self.locked = False                     # shown for information only
         self._order: list = []
         self._shown: list = []
@@ -26,7 +29,9 @@ class Ui:
     def end_frame(self) -> None:
         if self.release:
             self.active = None
-        self.press = self.release = self.key = None
+        self.press = self.release = self.key = self._entered = None
+        if self.typing not in self._order:
+            self.typing = None
         self._shown, self._order = self._order, []
         if self.focus not in self._shown:       # it went away with its tab
             self.focus = None
@@ -95,6 +100,36 @@ class Ui:
                                            (box.x + side * 0.8, box.y + side * 0.28)], 2.0 * self.pen.scale)
         self.pen.text(target, label, (box.right + self.pen.px(9), rect.centery), "body", self.ink, "midleft")
         return value != clicked
+
+    def number_field(self, target, name, rect, value: int | None) -> int | None:
+        """A number that can be typed over.  Returns the new one once Enter is pressed."""
+        over, clicked = self.control(name, rect, target)
+        theme, pen = self.theme, self.pen
+        entered = self._entered if self.typing == name else None
+        if entered is not None or (self.typing == name and self.press and not rect.collidepoint(self.press)):
+            self.typing = None
+        elif clicked and self.typing != name:
+            self.typing, self.text = name, ""
+        typing = self.typing == name
+        pygame.draw.rect(target, theme.paper, rect)
+        pygame.draw.rect(target, theme.ink if over or typing else theme.quiet, rect, 2 if typing else 1)
+        words = self.text if typing else "none" if value is None else str(value)
+        at = pen.text(target, words, (rect.right - pen.px(8), rect.centery), "strong", self.ink, "midright")
+        if typing:
+            stroke(target, theme.nav, (at.right + 2, rect.y + pen.px(5)), (at.right + 2, rect.bottom - pen.px(5)), 2)
+        return entered
+
+    def type_key(self, event) -> None:
+        """A key pressed while a number field is open."""
+        digits = {getattr(pygame, f"K_{pad}{d}"): str(d) for pad in ("", "KP") for d in range(10)}
+        if event.key in digits:
+            self.text = (self.text + digits[event.key])[:9]
+        elif event.key == pygame.K_BACKSPACE:
+            self.text = self.text[:-1]
+        elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and self.text:
+            self._entered = int(self.text)
+        elif event.key in (pygame.K_ESCAPE, pygame.K_TAB, pygame.K_RETURN, pygame.K_KP_ENTER):
+            self.typing = None
 
     def slider(self, target, name, rect, value, low, high, step, live=None):
         """A ruled scale with a pointer.  Returns the new value, or None if untouched."""

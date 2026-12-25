@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 
 UNITS = {"m": 1.0, "km": 0.001, "ft": 3.28084, "NM": 1 / 1852}
+# Grid intervals on offer, in the unit itself.
+GRID_CHOICES = {"m": (50, 100, 250), "km": (0.05, 0.1, 0.25), "ft": (200, 500, 1000), "NM": (0.05, 0.1, 0.25)}
 
 
 def nice_step(rough: float) -> float:
