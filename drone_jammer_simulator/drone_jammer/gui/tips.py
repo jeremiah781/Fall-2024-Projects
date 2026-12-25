@@ -1,4 +1,4 @@
-"""Four notes pinned to the chart for whoever opens the window for the first time."""
+"""Cards pinned to the chart: four notes for the first flight, and word of a flight that a crash left behind."""
 from __future__ import annotations
 
 import math
@@ -13,6 +13,64 @@ TIPS = (        # what each is about, and the words
     ("lobe", "The magenta lobe points to where the antenna hears the jammer. Thin means sure, fat means unsure."),
     ("", "In a hunt the jammer is hidden. Take bearings, mark where you think it is, report it and get a score."),
 )
+
+
+def draw_card(target, app, card, words: str, footnote: str, buttons, bottom: int | None = None) -> str | None:
+    """A card with words and buttons at ``card``, which gets its height here.  Returns the button pressed.
+
+    ``buttons`` are ``(name, label, chosen)``, drawn from the right.  With ``bottom`` the card stands on that line.
+    """
+    pen, ui, theme = app.pen, app.ui, app.theme
+    lines = pen.wrap(words, "body", card.width - pen.px(32))
+    card.height = pen.px(16) + len(lines) * pen.height("body") + pen.px(62)
+    if bottom is not None:
+        card.bottom = bottom
+    pygame.draw.rect(target, theme.paper, card)
+    pygame.draw.rect(target, theme.ink, card, max(1, pen.px(1.6)))
+    for i, line in enumerate(lines):
+        pen.text(target, line, (card.x + pen.px(16), card.y + pen.px(13) + i * pen.height("body")), "body", theme.ink)
+    y, right, pressed = card.bottom - pen.px(44), card.right - pen.px(16), None
+    pen.text(target, footnote, (card.x + pen.px(16), y + pen.px(15)), "note", theme.quiet, "midleft")
+    for name, label, chosen in buttons:
+        wide = max(pen.px(96), pen.width(label, "body") + pen.px(28))
+        if ui.button(target, name, pygame.Rect(right - wide, y, wide, pen.px(30)), label, chosen=chosen):
+            pressed = name
+        right -= wide + pen.px(8)
+    return pressed
+
+
+class Kept:
+    """Word of a flight that was in the air when the window stopped last time.  It is in the record by now."""
+
+    def __init__(self, flight=None):
+        self.flight = flight
+        self._card = pygame.Rect(0, 0, 0, 0)
+
+    def shown(self, app) -> bool:
+        return self.flight is not None and not (app.watching or app.compact or app.external)
+
+    def covers(self, app, at) -> bool:
+        return self.shown(app) and at is not None and self._card.collidepoint(at)
+
+    def dismiss(self) -> None:
+        self.flight = None
+
+    def draw(self, target, app) -> None:
+        if not self.shown(app):
+            return
+        pen, flight, inner = app.pen, self.flight, app.chart.rect.inflate(-app.pen.px(24), -app.pen.px(24))
+        seconds = int(flight.sim.time)
+        words = (f"Last time the window closed in the middle of mission {flight.sim.number}. "
+                 f"The {seconds // 60}:{seconds % 60:02d} flown until then were kept: they are in the Record tab.")
+        self._card = card = pygame.Rect(inner.x, 0, min(pen.px(430), inner.width), 0)
+        pressed = draw_card(target, app, card, words, "", (("kept go", "Go on", False), ("kept again", "Fly it again", False),
+                                                           ("kept watch", "Watch it", True)), bottom=inner.bottom)
+        if pressed:
+            self.flight = None
+            if pressed == "kept watch":
+                app.open_flight(flight)
+            elif pressed == "kept again" and flight.sim.number is not None:
+                app.fly_mission(flight.sim.number, flight.hunt)
 
 
 class Tips:
@@ -44,9 +102,9 @@ class Tips:
     def draw(self, target, app, reading) -> None:
         if not self.shown(app):
             return
-        pen, ui, theme, chart = app.pen, app.ui, app.theme, app.chart
+        pen, theme, chart = app.pen, app.theme, app.chart
         about, words = TIPS[self.at]
-        last = self.at == len(TIPS) - 1
+        last, hunting = self.at == len(TIPS) - 1, app.session.hunt
         lines = pen.wrap(words, "body", pen.px(330))
         card = pygame.Rect(0, 0, pen.px(362), pen.px(16) + len(lines) * pen.height("body") + pen.px(62))
         point = self._point(app, about, reading)
@@ -63,19 +121,14 @@ class Tips:
                 stroke(target, theme.ink, edge, end, 1.6 * pen.scale)
             pygame.draw.circle(target, theme.paper, [round(p) for p in point], ring + 1, max(3, pen.px(4)))
             pygame.draw.circle(target, theme.ink, [round(p) for p in point], ring, max(1, pen.px(1.6)))
-        pygame.draw.rect(target, theme.paper, card)
-        pygame.draw.rect(target, theme.ink, card, max(1, pen.px(1.6)))
-        for i, line in enumerate(lines):
-            pen.text(target, line, (card.x + pen.px(16), card.y + pen.px(13) + i * pen.height("body")), "body", theme.ink)
-        y = card.bottom - pen.px(44)
-        pen.text(target, f"{self.at + 1} of {len(TIPS)}", (card.x + pen.px(16), y + pen.px(15)), "note", theme.quiet, "midleft")
-        right = pygame.Rect(card.right - pen.px(136), y, pen.px(120), pen.px(30))
-        left = pygame.Rect(right.x - pen.px(114), y, pen.px(106), pen.px(30))
-        hunting = app.session.hunt          # then the last note has nothing to offer but to go on
-        if not (last and hunting) and ui.button(target, "tip skip", left, "Just watch" if last else "Skip"):
+        go_on = ("Go on hunting" if hunting else "Start a hunt") if last else "Next"
+        buttons = [("tip next", go_on, True)]
+        if not (last and hunting):          # then the last note has nothing to offer but to go on
+            buttons.append(("tip skip", "Just watch" if last else "Skip", False))
+        pressed = draw_card(target, app, card, words, f"{self.at + 1} of {len(TIPS)}", buttons)
+        if pressed == "tip skip":
             self.finish()
-        elif ui.button(target, "tip next", right, ("Go on hunting" if hunting else "Start a hunt") if last else "Next",
-                       chosen=True):
+        elif pressed == "tip next":
             if not last:
                 self.at += 1
             elif hunting:

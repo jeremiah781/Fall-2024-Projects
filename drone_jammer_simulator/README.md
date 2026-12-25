@@ -25,6 +25,7 @@ The first time, four short notes explain the chart. The autopilot flies until yo
 | --- | --- |
 | `--mission 48213` | flies that mission: always the same map |
 | `--hunt` | hides the jammer, so that you have to find it |
+| `--daily` | today's hunt: the same jammer for everyone |
 | `my.flight` | opens a saved flight |
 | `--compare my.flight` | shows a saved flight on the same map while you fly |
 | `my.flight --gif my.gif` | turns a saved flight into a GIF |
@@ -35,7 +36,7 @@ The first time, four short notes explain the chart. The autopilot flies until yo
 | `--text-size large` | `normal`, `large` or `largest`; also in Setup |
 | `--fullscreen` | fills the screen |
 
-The window remembers its size, your settings and every mission you finish. All of it is in `~/.drone_jammer`; set `DRONE_JAMMER_HOME` to use another folder.
+The window draws as many frames a second as your screen shows, or 120 if it cannot tell; Setup offers 30, 60 and 120. It remembers its size, your settings and every mission you finish. All of it is in `~/.drone_jammer`; set `DRONE_JAMMER_HOME` to use another folder.
 
 ## Hunt
 
@@ -48,11 +49,15 @@ Press `B` and the jammer disappears from the chart, which now fills in only wher
 3. **Mark the spot** with a right-click, and move the mark as you learn more.
 4. **Report it** with Enter. Being 80 m off costs half the points, and so does using up the clock.
 
+When the hunt is over the chart shows the answer, and a few lines say where the points went and how close your bearing lines passed.
+
 The skill is to find the jammer from a distance: flying right onto it also ends the hunt, but for half the points, and staying 200 m away keeps them all. The battery lasts 1,000 m; if it or the clock runs out, your mark counts as your report.
 
 Close to the jammer GPS fails, and the drone then goes by dead reckoning: it flies to where it *thinks* your point is, and your bearing lines start from where it thinks *it* is.
 
 Setup can hide two or three jammers, to be reported one after the other, and set them on the move, which makes old bearing lines go stale.
+
+**Today's hunt** (in Setup, or `--daily`) is one map a day with the standard settings, so everyone hunts the same jammer; only your first try counts. `Ctrl+C` copies the result of a flight as one line to pass on.
 
 Every mission has a number, at the bottom right. Type a friend's number there and you both hunt the same jammer.
 
@@ -63,6 +68,8 @@ The **Record** tab lists the missions you have finished. Choose one to fly it ag
 ![A trained agent, in blue, against the autopilot](docs/race.gif)
 
 `Ctrl+S` saves the flight on the chart to a file and `Ctrl+G` makes a GIF of it. Both go to `~/.drone_jammer`, in `saved` and `pictures`. Drop a flight file on the window to open it, or to compare if it is the mission you are flying. Flight files hold only numbers, never code, so they are safe to open.
+
+If the window ever stops because of an error, or the power goes, the flight in the air is not lost: it is saved every few seconds, and the next start puts it in the Record tab and offers it. An error also leaves a report in `~/.drone_jammer/crashes` that you can send; it names no folders of yours.
 
 A gamepad works if SDL knows it: left stick to fly, right stick for the crosshair, A to mark, X for a bearing, Y to report, B for the autopilot. `V` turns the sound off.
 

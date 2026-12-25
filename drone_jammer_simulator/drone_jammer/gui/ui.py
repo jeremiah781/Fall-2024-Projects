@@ -26,6 +26,11 @@ class Ui:
         self._order: list = []
         self._shown: list = []
 
+    @property
+    def shown_now(self) -> list:
+        """The controls drawn so far in this frame, in order."""
+        return self._order
+
     def end_frame(self) -> None:
         if self.release:
             self.active = None

@@ -147,6 +147,12 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 | 93 | **An example that learns**, in 45 seconds and with NumPy alone. |
 | 94 | **Flight files and GIFs.** Files that cannot carry code; GIFs of one to five megabytes. |
 | 95 | **Two flights on one map**, you against yourself, the autopilot or an agent, with the figures side by side. |
+| 96 | **Two or three jammers**, reported one after the other, and **jammers on the move**, which make old bearing lines go stale. |
+| 97 | **Training without the radio picture** (`spectrogram=False`): the same flight in a third of the time per step. |
+| 98 | **120 frames a second, on a third of the processor.** Panels that have not changed are not drawn again, the sky is painted in the background, and the drone is shown between physics steps: a frame costs about 3 ms where it cost 6. The map painter no longer multiplies by matrices that are nearly all zeros, which had kept the maths library's helper threads spinning: with moving obstacles the whole program went from 1.6 processor cores to half of one. |
+| 99 | **Nothing is lost in a crash.** The flight in the air is saved every few seconds and offered at the next start; an error leaves a report to send. Settings, the record and flights are written so that a power cut cannot leave half a file. |
+| 100 | **Today's hunt.** One map a day with the same settings for everyone, and the result in one line to pass on. |
+| 101 | **A debrief after each hunt**: where the points went, how close the bearing lines passed, and whether they crossed at a useful angle. |
 
 ## Left out on purpose
 

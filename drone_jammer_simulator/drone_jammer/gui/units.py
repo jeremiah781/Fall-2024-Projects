@@ -25,6 +25,11 @@ def format_distance(metres: float, unit: str, step: float | None = None) -> str:
     return f"{value:.0f}" if unit in ("m", "ft") else f"{value:.2f}"
 
 
+def whole(value: float) -> str:
+    """A number without decimals, and never "-0"."""
+    return str(round(value))
+
+
 def say_distance(metres: float, unit: str) -> str:
     """For sentences: with its unit, and in metres where kilometres or miles would read 0.00."""
     if unit in ("km", "NM") and metres * UNITS[unit] < 0.1:

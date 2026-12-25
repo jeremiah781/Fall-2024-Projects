@@ -8,8 +8,8 @@ import pytest
 
 from drone_jammer import DroneJammerEnv, Flight, Simulation
 from drone_jammer.__main__ import main, parse
-from drone_jammer.gui import gamepad, sound
-from drone_jammer.gui.app import App
+from drone_jammer.gui import crash, gamepad, sound
+from drone_jammer.gui.app import App, Pacer, daily_number, miss_distance
 from drone_jammer.gui.record import Record
 from drone_jammer.simulation import CAPTURED, FLYING, REPORTED
 from tests.test_flight import flown
@@ -643,6 +643,7 @@ def test_a_hunt_for_two_jammers(app):
     app.report()
     app.draw()
     assert app.sim.status == REPORTED and app.chart.visible_jammers(app.recorder.reading) == [0, 1]
+    assert not app.recorder.reading.active.any() and app._shown_reading().active.all()      # the answer: the map as it was
     entry = app.record.entries[-1]
     assert entry.found and entry.off_by == pytest.approx(25, abs=0.5)
 
@@ -697,3 +698,139 @@ def test_the_training_example_keeps_names_as_given(tmp_path, monkeypatch, capsys
     with pytest.raises(SystemExit):
         train.main()
     sys.modules.pop("train")
+
+
+# -- 120 pictures a second -------------------------------------------------------------
+def test_a_kept_picture_is_the_same_as_a_fresh_one(app):
+    app.sim.weather.set_state("Sunny")
+    pass_time(app, 2, draw=True)
+    app.paused = True
+    for tab in ("Receiver", "Setup", "Record"):
+        app.tab = tab
+        for _ in range(60):                             # until the bars of the gauges have come to rest
+            app.draw()
+        app.refresh()
+        app.draw()
+        # Everything beside and below the map; the map itself is still being painted in the background.
+        beside, below = (slice(app.chart.rect.right + 2, None), slice(None)), (slice(None), slice(app.strip_rect.top, None))
+        fresh = pygame.surfarray.array3d(app.window)
+        for _ in range(3):
+            app.draw()                                  # nothing happened: the panels come from the pictures kept
+            now = pygame.surfarray.array3d(app.window)
+            assert all(np.array_equal(fresh[part], now[part]) for part in (beside, below)), tab
+        assert app._column_key is not None
+
+
+def test_the_panel_is_drawn_again_when_something_happens(app):
+    drawn = []
+    original = app.panel.draw
+    app.panel.draw = lambda *arguments: (drawn.append(1), original(*arguments))
+    app.paused = True
+    app.draw()
+    app.draw()
+    count = len(drawn)
+    for _ in range(5):
+        app.draw()
+    assert len(drawn) == count                          # five frames from the picture
+    press(app, pygame.K_3)
+    app.draw()
+    assert len(drawn) == count + 1 and app.tab == "Setup"
+    app.handle(pygame.event.Event(pygame.MOUSEMOTION, pos=app.column_rect.center, rel=(1, 0), buttons=(0, 0, 0)))
+    app.draw()
+    app.draw()
+    assert len(drawn) == count + 3                      # the mouse is on it, so every frame is fresh
+
+
+def test_motion_is_smooth_between_physics_steps(app):
+    app.sim.weather.set_state("Sunny")
+    pass_time(app, 2)
+    places_shown = []
+    for _ in range(12):                                 # twice as many pictures as physics steps
+        app.update(1 / 120)
+        places_shown.append(app._shown_reading().position.copy())
+    steps = np.linalg.norm(np.diff(places_shown, axis=0), axis=1)
+    assert steps.min() > 0.3 * steps.max() > 0          # no picture shows the same place twice
+
+
+def test_the_pacer_never_runs_ahead():
+    pacer = Pacer()
+    waits = [pacer.wait(250) for _ in range(12)]
+    assert min(waits[1:]) >= 1 / 250 - 2e-4 and 100 < pacer.rate < 260
+
+
+# -- when things go wrong ------------------------------------------------------------------
+def test_a_crash_keeps_the_flight_and_writes_a_report(app, home, monkeypatch, capsys):
+    monkeypatch.setattr(crash, "STALE", 0.0)
+    pass_time(app, 4)
+    number = app.sim.number
+
+    def fail():
+        raise RuntimeError("the map ran out of paper")
+    app.draw = fail
+    with pytest.raises(RuntimeError, match="paper"):
+        app.run()
+    report = next((home / "crashes").iterdir()).read_text()
+    assert "the map ran out of paper" in report and f"Mission:   {number}" in report and str(home.parent) not in report
+    assert "The flight so far was kept" in capsys.readouterr().err
+    assert len(list((home / "autosave").iterdir())) == 1
+    again = App(Simulation(seed=6), size=(1280, 800))
+    entry = again.record.entries[-1]
+    assert (entry.mission, entry.outcome) == (number, "cut short") and not list((home / "autosave").iterdir())
+    assert again.kept.shown(again) and not again.tips.shown(again)
+    pass_time(again, 1, draw=True)
+    assert again.sim.time == 0                          # the card waits for an answer
+    click(again, places(again)["kept watch"].center)
+    assert again.watching and again.sim.number == number and not again.kept.shown(again)
+    again.close()
+
+
+def test_the_flight_in_the_air_is_saved_as_it_goes(app, home):
+    for _ in range(400):
+        app.update(1 / 60)
+    app._saving.result()
+    saved = Flight.load(crash.autosave_path())
+    assert saved.cut_short and saved.outcome == "cut short" and 2 < saved.sim.time <= app.sim.time
+    assert crash.left_behind() == []                    # its window is alive, so nobody takes it away
+    app.speed = 4.0
+    pass_time(app, 12)
+    assert app.sim.status == CAPTURED and not crash.autosave_path().exists()
+
+
+# -- today's hunt and what a hunt teaches --------------------------------------------------
+def test_todays_hunt_is_the_same_for_everyone(app):
+    app.set_jammers(3)
+    app.sim.config.radio.jammer_eirp_dbm = 20.0
+    app.tab = "Setup"
+    click(app, places(app)[("game", "Today's hunt")].center)
+    sim = app.sim
+    assert sim.number == daily_number() and app.session.hunt and app.is_daily
+    assert (len(sim.jammers), sim.config.radio.jammer_eirp_dbm, sim.preset) == (1, 3.0, "Custom")
+    assert np.array_equal(sim.jammer, Simulation(seed=daily_number()).jammer)
+    app.place_mark(sim.jammer + [30.0, 0.0])
+    app.report()
+    assert "hunt of" in app.result_text() and "30 m off" in app.result_text() and "of 100" in app.result_text()
+    press(app, pygame.K_c, pygame.KMOD_CTRL)
+    assert app.result_text() in app._notice
+    app.fly_daily()
+    assert "practice" in app._notice
+    press(app, pygame.K_n)
+    assert len(app.sim.jammers) == 3 and app.sim.config.radio.jammer_eirp_dbm == 20       # the user's own are back
+
+
+def test_a_hunt_ends_with_a_debrief(app):
+    assert miss_distance(np.zeros(2), 0.0, (100.0, 30.0)) == pytest.approx(30)
+    assert miss_distance(np.zeros(2), 0.0, (-40.0, 30.0)) == pytest.approx(50)        # it points away
+    app.set_hunt(True)
+    sim = app.sim
+    for _ in range(2):
+        sim.finder.bearing = float(np.arctan2(*(sim.jammer - sim.navigator.estimate)[::-1])) + 0.1
+        app.draw_bearing()
+    inward = (500 - sim.jammer) / np.linalg.norm(500 - sim.jammer)        # a mark has to be on the field
+    app.place_mark(sim.jammer + 160 * inward)
+    app.report()
+    first, second, third = app.session.debrief
+    assert first == "Points lost: the mark 75." and "crossing at 0°" in second and "wide angle" in third
+    app.draw()
+    app.recorder.cursor = 0.0
+    app.new_mission()
+    assert not app.session.debrief

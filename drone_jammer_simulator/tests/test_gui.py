@@ -51,6 +51,7 @@ def places(app):
             found[name] = rect.copy()
         return original(name, rect, target)
     app.ui.control = spy
+    app.refresh()               # not the picture kept from the last frame
     app.draw()
     del app.ui.control
     return found

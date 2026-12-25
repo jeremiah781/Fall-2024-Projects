@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 from ..config import JAMMER_KINDS, WEATHER_PARAMS
+from ..flight import replace_file
 from ..simulation import Simulation
 from .theme import ALIASES, THEMES
 from .units import GRID_CHOICES, UNITS
@@ -51,6 +52,8 @@ def load() -> dict:
     if is_number(stored.get("grid_step")):
         steps = [s / UNITS[unit] for s in GRID_CHOICES[unit]]
         good["grid_step"] = next((s for s in steps if abs(s - stored["grid_step"]) < 1e-6 * s), 0.0)
+    if stored.get("frame_rate") in (30, 60, 120):
+        good["frame_rate"] = stored["frame_rate"]
     if is_number(stored.get("volume")):
         good["volume"] = min(max(float(stored["volume"]), 0.0), 1.0)
     size = stored.get("window")
@@ -62,10 +65,9 @@ def load() -> dict:
 
 
 def save(chosen: dict) -> None:
-    folder = data_folder()
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "preferences.json").write_text(json.dumps(chosen, indent=2) + "\n", encoding="utf-8")
+    text = json.dumps(chosen, indent=2) + "\n"
+    try:        # in one step, so that a power cut cannot leave half a file
+        replace_file(data_folder() / "preferences.json", lambda file: file.write(text.encode("utf-8")))
     except OSError as problem:
         print(f"Preferences were not saved: {problem}")
 

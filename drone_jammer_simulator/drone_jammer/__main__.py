@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import faulthandler
 import sys
 from pathlib import Path
 
@@ -14,6 +15,7 @@ def parse(arguments=None) -> argparse.Namespace:
     parser.add_argument("flight", nargs="?", type=Path, help="a saved flight to watch")
     parser.add_argument("--mission", "--seed", type=int, metavar="NUMBER", help="fly this mission: always the same map")
     parser.add_argument("--hunt", action="store_true", help="hide the jammer and find it yourself")
+    parser.add_argument("--daily", action="store_true", help="today's hunt: the same jammer for everyone")
     parser.add_argument("--compare", type=Path, metavar="FLIGHT", help="show this flight on the same map")
     parser.add_argument("--gif", type=Path, metavar="FILE", help="write the saved flight to a GIF and leave")
     parser.add_argument("--preset", choices=[name.lower() for name in PRESETS], help="difficulty to start with")
@@ -35,6 +37,8 @@ def parse(arguments=None) -> argparse.Namespace:
 
 def main(arguments=None) -> None:
     options = parse(arguments)
+    if sys.stderr is not None:      # a double-click app has none
+        faulthandler.enable()       # if the machinery below Python falls over, say where
     from .config import Config
     from .flight import Flight, FlightError
     from .simulation import Simulation
@@ -75,6 +79,8 @@ def main(arguments=None) -> None:
               remember=not (options.preset or options.jammer or racing))
     if options.unit:
         app.chart.unit = options.unit
+    if options.daily:
+        app.fly_daily()
     if flight:
         app.open_flight(flight)
     if rival:
