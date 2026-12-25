@@ -47,15 +47,15 @@ The window also comes as an app for Linux, Windows and Macs with Apple silicon. 
 
 | System | File | After unpacking |
 | --- | --- | --- |
-| Linux | `Drone-and-jammer-linux-x86_64.tar.gz` | run the file `Drone and jammer` in the folder of that name |
+| Linux: Ubuntu 22.04, or another system of that age or newer | `Drone-and-jammer-linux-x86_64.tar.gz` | run the file `Drone and jammer` in the folder of that name |
 | Windows | `Drone-and-jammer-windows-x86_64.zip` | open `Drone and jammer.exe` in the folder of that name |
 | macOS | `Drone-and-jammer-macos-arm64.zip` | open `Drone and jammer.app` |
 
 The apps are not signed. Windows asks before it starts one: choose *More info*, then *Run anyway*. macOS refuses the first time: open System Settings, go to *Privacy & Security* and choose *Open Anyway*.
 
-The app is the same window and takes the same options. It keeps its settings and flights in the same `~/.drone_jammer`. So far only the Linux app has been started; the Windows and macOS apps are untested. [packaging/README.md](packaging/README.md) says how to build one yourself.
+The app is the same window and takes the same options. It keeps its settings and flights in the same `~/.drone_jammer`. Each build is started once on GitHub, without a screen, before it is offered: it has to fly and make a GIF. Nobody has yet opened the Windows or the macOS app by hand. [packaging/README.md](packaging/README.md) says how to build one yourself.
 
-**Automatic tests**: every push and pull request that touches this folder runs Ruff and the tests on GitHub, on Linux, Windows and macOS with Python 3.10, 3.13 and 3.14, and builds the three apps. The steps are in `.github/workflows/drone-jammer.yml` at the top of the repository.
+**Automatic tests**: every push and pull request that touches this folder runs Ruff and the tests on GitHub, on Linux, Windows and macOS with Python 3.10, 3.13 and 3.15, and builds the three apps. The steps are in `.github/workflows/drone-jammer.yml` at the top of the repository.
 
 ## Hunt
 
