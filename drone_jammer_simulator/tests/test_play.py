@@ -1,0 +1,513 @@
+"""Everything a person does in the window: hunting, clicking, comparing, listening."""
+import json
+import sys
+
+import numpy as np
+import pygame
+import pytest
+
+from drone_jammer import DroneJammerEnv, Flight, Simulation
+from drone_jammer.__main__ import main, parse
+from drone_jammer.gui import gamepad, sound
+from drone_jammer.gui.app import App
+from drone_jammer.gui.record import Record
+from drone_jammer.simulation import CAPTURED, FLYING, REPORTED
+from tests.test_flight import flown
+from tests.test_gui import click, pass_time, places, press
+
+
+@pytest.fixture
+def app(home):
+    """A real window, so that missions are recorded; the tips are out of the way."""
+    home.mkdir()
+    (home / "preferences.json").write_text(json.dumps({"tips_seen": True}))
+    app = App(Simulation(seed=5), size=(1280, 800))
+    yield app
+    app.close()
+
+
+def on_chart(app, point):
+    return tuple(int(v) for v in app.chart.to_screen(point))
+
+
+def right_click(app, at):
+    app.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=3, pos=at))
+
+
+def free_point(app, away=150.0):
+    """A place with nothing in it, not too close to the drone."""
+    from drone_jammer.geometry import distance_to_rects
+    rng = np.random.default_rng(1)
+    while True:
+        point = rng.uniform(100, 900, 2)
+        if distance_to_rects(point, app.sim.obstacles).min() > 30 and np.linalg.norm(point - app.sim.position) > away:
+            return point
+
+
+# -- hunting ------------------------------------------------------------------------
+def test_a_hunt_from_start_to_score(app):
+    seen = app.sim.jammer.copy()
+    press(app, pygame.K_b)
+    assert app.session.hunt and not app.autopilot
+    assert not np.array_equal(app.sim.jammer, seen)         # that map had been on the screen
+    assert app.chart.blind and not app.chart.jammer_visible(app.recorder.reading)
+    pass_time(app, 1)
+    press(app, pygame.K_RETURN)                             # nothing to report yet
+    assert app.sim.status == FLYING
+    right_click(app, on_chart(app, app.sim.jammer + [12.0, 0.0]))
+    app.draw()
+    press(app, pygame.K_RETURN)
+    assert app.sim.status == REPORTED and app.sim.guess_error == pytest.approx(12, abs=2)
+    assert not app.chart.blind and app.chart.jammer_visible(app.recorder.reading)      # now the answer is shown
+    entry = app.record.entries[-1]
+    assert entry.game == "hunt" and entry.found and entry.pilot == "You" and entry.score > 75
+
+
+def test_a_hunt_gives_nothing_away(app):
+    app.set_hunt(True)
+    for flag in ("oblique", "debug"):
+        setattr(app.chart, flag, True)
+    app.cursor = on_chart(app, app.sim.jammer)
+    app.draw()
+    press(app, pygame.K_k)
+    press(app, pygame.K_p)
+    assert app.chart.veiled and not app.autopilot
+    app.chart.oblique = False
+    words = []
+    app.chart.note = lambda target, lines, at: words.extend(lines)
+    app.draw()
+    assert "Jammer" not in words and "Not surveyed yet" in words
+    app.sim.position = app.sim.jammer + [40.0, 0.0]         # even right beside it
+    app.chart.surveyed[:] = 1
+    app.draw()
+    assert not app.chart.jammer_visible(app.recorder.reading)
+
+
+def test_flying_onto_the_jammer_also_ends_a_hunt(app):
+    app.set_hunt(True)
+    app.sim.position = app.sim.jammer + [14.0, 0.0]         # obstacles keep 25 m from a jammer
+    app.sim.navigator.estimate = app.sim.position.copy()
+    app.fly_to(app.sim.jammer)
+    pass_time(app, 3)
+    assert app.sim.status == CAPTURED and app.sim.hunt_score() > 95
+
+
+def test_bearing_lines_start_where_the_drone_thinks_it_is(app):
+    app.set_hunt(True)
+    for _ in range(15):
+        press(app, pygame.K_o)
+    assert len(app.session.bearings) == 12
+    assert np.array_equal(app.session.bearings[0][0], app.sim.navigator.estimate)
+    app.new_mission()
+    assert not app.session.bearings and app.session.hunt
+
+
+# -- flying by click ----------------------------------------------------------------
+def test_a_click_sends_the_drone_there(app):
+    target = free_point(app)
+    app.sim.config.radio.jammer_eirp_dbm = -15.0
+    click(app, on_chart(app, target))
+    assert not app.autopilot and len(app.session.route) == 1
+    app.speed = 4.0
+    pass_time(app, 14)
+    assert app.session.route == [] and np.linalg.norm(app.sim.navigator.estimate - target) < 12
+
+
+def test_shift_click_adds_to_the_route(app, monkeypatch):
+    a, b = free_point(app), free_point(app, 300)
+    click(app, on_chart(app, a))
+    monkeypatch.setattr(pygame.key, "get_mods", lambda: pygame.KMOD_SHIFT)
+    click(app, on_chart(app, b))
+    assert len(app.session.route) == 2
+    monkeypatch.undo()
+    click(app, on_chart(app, b))
+    assert len(app.session.route) == 1
+    press(app, pygame.K_ESCAPE)
+    assert app.session.route == []
+
+
+def test_a_drag_is_not_a_click(app):
+    app.draw()
+    app.chart.zoom = 3.0
+    at = app.chart.rect.center
+    app.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=at))
+    app.handle(pygame.event.Event(pygame.MOUSEMOTION, pos=(at[0] + 60, at[1]), rel=(60, 0), buttons=(1, 0, 0)))
+    app.handle(pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=(at[0] + 60, at[1])))
+    assert app.session.route == [] and app.autopilot
+
+
+def test_no_flying_into_an_obstacle_on_purpose(app):
+    x, y, w, h = app.sim.obstacles[0]
+    click(app, on_chart(app, (x + w / 2, y + h / 2)))
+    assert app.session.route == [] and "obstacle" in app._notice
+
+
+def test_the_keys_take_over_from_the_route(app):
+    click(app, on_chart(app, free_point(app)))
+    press(app, pygame.K_w)
+    assert app.session.route == []
+
+
+# -- mission numbers ----------------------------------------------------------------
+def test_a_number_can_be_typed(app):
+    click(app, places(app)["number"].center)
+    assert app.ui.typing == "number"
+    for key in (pygame.K_4, pygame.K_8, pygame.K_9, pygame.K_BACKSPACE, pygame.K_2, pygame.K_KP1, pygame.K_3):
+        press(app, key)
+    assert app.tab == "Receiver" and app.ui.text == "48213"         # no shortcut fired
+    press(app, pygame.K_RETURN)
+    app.draw()
+    assert app.sim.number == 48213 and app.ui.typing is None
+    assert np.array_equal(app.sim.jammer, Simulation(seed=48213).jammer)
+
+
+def test_leaving_the_field_changes_nothing(app):
+    for leave in (lambda: press(app, pygame.K_ESCAPE), lambda: click(app, app.chart.rect.midleft)):
+        click(app, places(app)["number"].center)
+        press(app, pygame.K_7)
+        leave()
+        app.draw()
+        assert app.ui.typing is None and app.sim.number == 5
+
+
+def test_the_same_mission_again(app):
+    pass_time(app, 2)
+    jammer = app.sim.jammer.copy()
+    press(app, pygame.K_z)
+    assert app.sim.time == 0 and app.sim.number == 5 and np.array_equal(app.sim.jammer, jammer)
+    press(app, pygame.K_n)
+    assert app.sim.number != 5 and 0 <= app.sim.number < 1_000_000
+
+
+# -- the record ---------------------------------------------------------------------
+def test_missions_are_remembered_between_sessions(app, home):
+    app.speed = 4.0
+    pass_time(app, 14)
+    assert app.sim.status == CAPTURED
+    record = Record(home)
+    entry = record.entries[0]
+    assert (entry.mission, entry.pilot, entry.found) == (5, "Autopilot", True)
+    assert Flight.load(record.path(entry)).score == pytest.approx(entry.score, abs=0.1)
+    assert record.best("Autopilot") == entry.score and record.best("Hunts") is None
+
+
+def test_the_record_survives_a_bad_line_and_clears_old_recordings(home, monkeypatch):
+    monkeypatch.setattr("drone_jammer.gui.record.KEEP", 2)
+    record = Record(home)
+    for number in range(4):
+        record.add(flown(number, 0.5), "Custom")
+    with open(home / "record.csv", "a") as file:
+        file.write("this,is,not,a,mission\n")
+    record = Record(home)
+    assert len(record.entries) == 4 and len(list((home / "flights").iterdir())) == 2
+    assert record.path(record.entries[0]) is None and record.path(record.entries[-1]) is not None
+    record.entries[-1].file = "../preferences.json"         # a table somebody tampered with
+    assert record.path(record.entries[-1]) is None
+
+
+@pytest.fixture
+def veteran(app, home):
+    """The same window with some history."""
+    for number in (20, 21, 22):
+        app.record.add(flown(number, 3.0), "Custom")
+    app.tab = "Record"
+    app.panel.record.group = "Autopilot"
+    app.draw()
+    return app
+
+
+def test_choosing_a_mission_and_flying_it_again(veteran):
+    app = veteran
+    click(app, places(app)[("row", 0)].center)
+    assert app.panel.record.chosen.mission == 22
+    click(app, places(app)["again"].center)
+    assert app.sim.number == 22
+
+
+def test_watching_a_flight_leaves_the_own_one_waiting(veteran):
+    app = veteran
+    pass_time(app, 2)
+    mine, time, surveyed = app.sim, app.sim.time, app.chart.surveyed.sum()
+    click(app, places(app)[("row", 1)].center)
+    click(app, places(app)["watch"].center)
+    assert app.watching and app.sim.number == 21 and app.recorder.playing
+    pass_time(app, 1)
+    for key in (pygame.K_e, pygame.K_j, pygame.K_o, pygame.K_x, pygame.K_RETURN):      # it is not to be changed
+        press(app, key)
+    assert app.session.flight.sim.preset == "Custom" and app.sim.status == FLYING
+    press(app, pygame.K_ESCAPE)
+    assert not app.watching and app.sim is mine and app.sim.time == time
+    assert app.chart.surveyed.sum() == surveyed
+    pass_time(app, 0.5)
+    assert app.sim.time > time
+
+
+def test_comparing_flies_the_same_mission(veteran):
+    app = veteran
+    click(app, places(app)[("row", 0)].center)
+    click(app, places(app)["compare"].center)
+    assert app.sim.number == 22 and app.rival_flight.sim.number == 22
+    pass_time(app, 1.5)
+    app.draw()
+    _, position, name = app.chart.rival
+    flight = app.rival_flight
+    assert name == "Autopilot before" and np.linalg.norm(position - flight.readings[15].position) < 3
+    press(app, pygame.K_z)
+    assert app.rival_flight is flight                       # still the same map
+    press(app, pygame.K_n)
+    assert app.rival is None
+
+
+def test_a_dropped_file_is_opened_or_compared(app, tmp_path):
+    same, other = flown(5, 2.0).save(tmp_path / "same"), flown(9, 2.0).save(tmp_path / "other")
+    pass_time(app, 1)
+    app.handle(pygame.event.Event(pygame.DROPFILE, file=str(same)))
+    app.draw()
+    assert app.rival is not None and not app.watching
+    app.handle(pygame.event.Event(pygame.DROPFILE, file=str(other)))
+    app.draw()
+    assert app.watching and app.rival is None
+    app.handle(pygame.event.Event(pygame.DROPFILE, file=str(tmp_path / "nothing.flight")))
+    assert "could not be read" in app._notice
+
+
+def test_saving_a_flight(app, home):
+    pass_time(app, 1)
+    press(app, pygame.K_s, pygame.KMOD_CTRL)
+    saved, = (home / "saved").iterdir()
+    assert Flight.load(saved).sim.number == 5 and app.autopilot      # Ctrl+S does not fly south
+
+
+def test_a_gif_ends_with_the_result(tmp_path):
+    from PIL import Image
+    path = flown(5, 60.0).save(tmp_path / "f")
+    main([str(path), "--gif", str(tmp_path / "f.gif"), "--unit", "ft"])
+    with Image.open(tmp_path / "f.gif") as gif:
+        assert gif.n_frames > 50 and gif.size == (640, 754)
+        gif.seek(gif.n_frames - 1)
+        last = np.asarray(gif.convert("RGB")).astype(int)
+    app = App(Simulation(seed=0), offscreen=True, compact=True, bare=True, size=(640, 754))
+    app.open_flight(path)
+    app.recorder.go_live()
+    app.chart.unit, app.chart.weather = "ft", False
+    app.draw()
+    expected = pygame.surfarray.array3d(app.window).swapaxes(0, 1).astype(int)
+    assert app.sim.status == CAPTURED and np.abs(last - expected).mean() < 4
+    app.close()
+
+
+# -- comfort ------------------------------------------------------------------------
+def test_the_window_remembers(home):
+    app = App(Simulation(seed=5), size=(1000, 700), remember=True)
+    app.tips.finish()
+    app.tab, app.text_size = "Setup", "Large"
+    app.set_hunt(True)
+    app.sim.config.radio.jammer_eirp_dbm, app.sim.config.world.use_time = 9.0, False
+    app.sim.weather.set_state("Foggy")
+    app._windowed = (900, 640)
+    app._save_preferences()
+    app.close()
+    app = App(Simulation(seed=6), remember=True)
+    assert (app.tab, app.text_size, app.session.hunt, app.window.get_size()) == ("Setup", "Large", True, (900, 640))
+    assert app.sim.config.radio.jammer_eirp_dbm == 9 and not app.sim.config.world.use_time
+    assert app.sim.weather.now["fog_density"] == 1 and not app.sim.weather.automatic and not app.tips.active
+    app.close()
+    app = App(Simulation(seed=6))                           # somebody else's mission is not to be changed
+    assert app.sim.config.radio.jammer_eirp_dbm == 3
+    app.close()
+
+
+def test_nonsense_in_the_preferences_is_ignored(home):
+    home.mkdir()
+    (home / "preferences.json").write_text(json.dumps({
+        "window": [1, "x"], "text_size": "Huge", "tab": 7, "hunt": "yes", "volume": "loud",
+        "mission": {"velocity": 1e9, "jammer_eirp_dbm": None, "symbol_rate": True, "weather": {"fog_density": "thick"},
+                    "jammer_kind": "laser", "use_time": 3}}))
+    app = App(Simulation(seed=6), remember=True)
+    app.draw()
+    assert app.sim.preset == "Custom" and app.sim.config.world.use_time and app.text_size == "Normal"
+    app.close()
+
+
+@pytest.mark.parametrize("size", [(1600, 1000), (1366, 768), (1000, 1300)])
+@pytest.mark.parametrize("text", ["Large", "Largest"])
+def test_large_text_fits(home, size, text):
+    app = App(Simulation(seed=5), offscreen=True, size=size, text_size=text)
+    for tab in ("Weather", "Setup", "Record", "Legend"):
+        app.tab = tab
+        app.draw()
+        spots = [rect for name, rect in places(app).items() if app.column_rect.colliderect(rect)]
+        assert app.column_rect.inflate(8, 8).contains(spots[0].unionall(spots)), tab
+        app.panel.legend_page = "Keys"
+    app.close()
+
+
+def test_the_tips_are_shown_once(home):
+    app = App(Simulation(seed=5), size=(1280, 800))
+    assert app.tips.active
+    pass_time(app, 1, draw=True)
+    assert app.sim.time == 0                                # the flight waits for the reader
+    for _ in range(3):
+        click(app, places(app)["tip next"].center)
+    assert app.session.route == []                          # those clicks were not for the map
+    click(app, places(app)["tip next"].center)
+    assert not app.tips.active and app.session.hunt
+    app._save_preferences()
+    app.close()
+    app = App(Simulation(seed=5), size=(1280, 800))
+    assert not app.tips.active
+    press(app, pygame.K_F1)
+    assert app.tips.active
+    app.close()
+
+
+def test_the_beep_quickens_and_climbs(monkeypatch):
+    played = []
+    sounds = sound.Sounds(0.5)
+    if not sounds.available:
+        pytest.skip("no sound device, not even a dummy one")
+    monkeypatch.setattr(sounds, "_play", played.append)
+
+    def listen(level):
+        played.clear()
+        sounds.begin()
+        for k in range(600):
+            sounds.listen(k / 60, level, "locked")
+        return len(played), sounds._beeps.index(played[0]) if played else None
+    assert listen(-30) == (0, None)
+    counts, pitches = zip(*(listen(level) for level in (-5, 10, 30)))
+    assert counts[0] < counts[1] < counts[2] and pitches[0] < pitches[1] < pitches[2]
+    played.clear()
+    sounds.listen(20.0, -30.0, "lost")
+    sounds.listen(21.0, -30.0, "degraded")
+    assert played == [sounds._lost, sounds._back]
+    sounds.close()
+    sounds.listen(0, 0, "locked")                           # harmless once closed
+
+
+def test_no_sound_device_is_no_trouble(app, monkeypatch):
+    app.sounds.close()
+
+    def fail(*_):
+        raise pygame.error("no device")
+    monkeypatch.setattr(pygame.mixer, "init", fail)
+    app.sounds = sound.Sounds()
+    app.tab = "Setup"
+    press(app, pygame.K_v)
+    pass_time(app, 1, draw=True)
+    assert "no sound device" in app._notice
+
+
+class FakePad:
+    """What pygame hands out for a real one."""
+
+    name = "Test pad"
+
+    def __init__(self, index=0):
+        self.axes, self.buttons = {}, set()
+
+    def attached(self):
+        return True
+
+    def get_axis(self, axis):
+        return self.axes.get(axis, 0)
+
+    def get_button(self, button):
+        return button in self.buttons
+
+
+@pytest.fixture
+def pad(app, monkeypatch):
+    if gamepad.controller is None:
+        pytest.skip("this pygame has no controller support")
+    monkeypatch.setattr(gamepad.controller, "Controller", FakePad)
+    app.handle(pygame.event.Event(pygame.CONTROLLERDEVICEADDED, device_index=0))
+    return app.pad._pad
+
+
+def test_a_gamepad_flies_at_any_angle_and_speed(app, pad):
+    assert "Test pad" in app._notice
+    pad.axes = {pygame.CONTROLLER_AXIS_LEFTX: 16000, pygame.CONTROLLER_AXIS_LEFTY: -8000}
+    pass_time(app, 1)
+    velocity = app.sim.velocity
+    assert not app.autopilot and np.degrees(np.arctan2(velocity[1], velocity[0])) == pytest.approx(26.6, abs=1)
+    assert 0.3 < np.linalg.norm(velocity) / app.sim.ground_speed < 0.6
+    pad.axes = {pygame.CONTROLLER_AXIS_LEFTX: 3000}         # a worn stick that does not quite centre
+    pass_time(app, 2)
+    assert np.linalg.norm(app.sim.velocity) < 0.5
+
+
+def test_a_hunt_with_the_gamepad(app, pad):
+    def push(button):
+        app.handle(pygame.event.Event(pygame.CONTROLLERBUTTONDOWN, button=button, instance_id=0))
+    app.set_hunt(True)
+    push(pygame.CONTROLLER_BUTTON_X)
+    assert len(app.session.bearings) == 1
+    pad.axes = {pygame.CONTROLLER_AXIS_RIGHTX: 32767}
+    pass_time(app, 0.3)
+    app.draw()
+    assert app.chart.crosshair and app.cursor[0] > app.chart.to_screen(app.sim.position)[0] + 50
+    push(pygame.CONTROLLER_BUTTON_A)
+    assert np.allclose(app.session.mark, app.chart.to_world(app.cursor))
+    push(pygame.CONTROLLER_BUTTON_Y)
+    assert app.sim.status == REPORTED
+    push(pygame.CONTROLLER_BUTTON_BACK)
+    assert app.sim.status == FLYING
+
+
+# -- around the window --------------------------------------------------------------
+def test_an_environment_window_stays_an_environment_window():
+    env = DroneJammerEnv(render_mode="human", seed=1)
+    env.reset()
+    app = env._app
+    app.tab = "Record"
+    env.step(0)
+    assert app.tab == "Receiver" and app.sounds is None and app.pad is None and not app.tips.active
+    jammer = env.sim.jammer.copy()
+    for key in (pygame.K_b, pygame.K_n, pygame.K_z, pygame.K_o, pygame.K_RETURN, pygame.K_F1):
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=key, mod=0))
+    pygame.event.post(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=3, pos=app.chart.rect.center))
+    env.step(0)
+    assert np.array_equal(env.sim.jammer, jammer) and app.session.mark is None and not env.window_closed
+    pygame.event.post(pygame.event.Event(pygame.QUIT))
+    env.step(0)
+    assert env.window_closed
+    env.close()
+
+
+def test_command_line_options(tmp_path):
+    options = parse(["my.flight", "--gif", "my.gif", "--text-size", "large"])
+    assert str(options.flight) == "my.flight" and options.text_size == "large"
+    assert parse(["--seed", "7", "--hunt"]).mission == 7
+    for wrong in (["--gif", "x.gif"], ["--mission", "-1"], ["--mission", "12345678901"]):
+        with pytest.raises(SystemExit):
+            parse(wrong)
+    with pytest.raises(SystemExit, match="could not be read"):
+        main([str(tmp_path / "missing.flight")])
+
+
+def test_the_training_example_learns_something(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend("examples")
+    import train
+    policy = train.train(rounds=2, missions=2)
+    policy.save(tmp_path / "agent.npz")
+    again = train.Policy.load(tmp_path / "agent.npz")
+    x = np.random.default_rng(0).normal(size=(5, train.FEATURES))
+    assert np.array_equal(policy.probabilities(x)[0], again.probabilities(x)[0])
+    # The slope used for learning is the true one.
+    policy = train.Policy(3)
+    actions, advantages = np.array([0, 3, 5, 5, 1]), np.array([1.0, -0.5, 0.3, 2.0, -1.0])
+
+    def goal(weights):
+        policy.weights = weights
+        p = policy.probabilities(x)[0]
+        return float((np.log(p[np.arange(5), actions]) * advantages).mean())
+    base = [w.copy() for w in policy.weights]
+    p, hidden = policy.probabilities(x)
+    push = -p * advantages[:, None]
+    push[np.arange(5), actions] += advantages
+    slope = ((push @ base[1]) * (1 - hidden ** 2)).T @ x / 5
+    nudged = [w.copy() for w in base]
+    nudged[0][4, 2] += 1e-6
+    assert (goal(nudged) - goal(base)) / 1e-6 == pytest.approx(slope[4, 2], rel=1e-3)
+    sys.modules.pop("train")

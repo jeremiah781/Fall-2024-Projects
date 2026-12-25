@@ -73,6 +73,34 @@ def jammer(pen: Pen, target, center, color, rim, size=46):
     pen.stamp(target, symbol, (center[0], center[1] - pixels * (37 / 46 - 0.5)))
 
 
+def waypoint(pen: Pen, target, center, color, rim, size=24):
+    """The four-pointed star that charts use for a waypoint."""
+    def paint(big, f):
+        middle, unit = big.get_width() / 2, big.get_width() / 24
+        for shade, extra in ((rim, 2.0), (color, 0.0)):
+            points = []
+            for k in range(8):
+                r = (9 + 1.4 * extra if k % 2 == 0 else 3 + extra) * unit
+                a = math.radians(45 * k)
+                points.append((middle + r * math.cos(a), middle + r * math.sin(a)))
+            pygame.draw.polygon(big, shade, points)
+        pygame.draw.circle(big, rim, (middle, middle), 1.8 * unit)
+    pen.stamp(target, pen.symbol(("waypoint", color, rim), pen.px(size), paint), center)
+
+
+def mark(pen: Pen, target, center, color, rim, size=34):
+    """The hunter's guess: a cross in a circle."""
+    def paint(big, f):
+        middle, unit = big.get_width() / 2, big.get_width() / 34
+        for shade, extra in ((rim, 1.8), (color, 0.0)):
+            width = round((2.6 + 2 * extra) * unit)
+            pygame.draw.circle(big, shade, (middle, middle), (11 + extra) * unit, width)
+            for way in (-1, 1):
+                d = 6.0 * unit
+                pygame.draw.line(big, shade, (middle - d, middle - way * d), (middle + d, middle + way * d), width)
+    pen.stamp(target, pen.symbol(("mark", color, rim), pen.px(size), paint), center)
+
+
 def rose(pen: Pen, target, center, color, halo, radius=86):
     """The compass rose printed around radio beacons on aviation charts."""
     size = pen.px(2 * radius + 44)

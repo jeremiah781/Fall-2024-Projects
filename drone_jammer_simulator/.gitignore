@@ -4,3 +4,5 @@ build/
 .venv/
 .pytest_cache/
 training_log.csv
+examples/*.npz
+examples/*.flight

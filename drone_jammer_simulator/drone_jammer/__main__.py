@@ -2,39 +2,71 @@
 from __future__ import annotations
 
 import argparse
-
-import numpy as np
+import sys
+from pathlib import Path
 
 from .config import JAMMER_KINDS, PRESETS
 
 
 def parse(arguments=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m drone_jammer", description="Hunt a GPS jammer with a drone.")
-    parser.add_argument("--seed", type=int, help="fly the same missions again")
+    parser.add_argument("flight", nargs="?", type=Path, help="a saved flight to watch")
+    parser.add_argument("--mission", "--seed", type=int, metavar="NUMBER", help="fly this mission: always the same map")
+    parser.add_argument("--hunt", action="store_true", help="hide the jammer and find it yourself")
+    parser.add_argument("--compare", type=Path, metavar="FLIGHT", help="show this flight on the same map")
+    parser.add_argument("--gif", type=Path, metavar="FILE", help="write the saved flight to a GIF and leave")
     parser.add_argument("--preset", choices=[name.lower() for name in PRESETS], help="difficulty to start with")
     parser.add_argument("--jammer", choices=JAMMER_KINDS, help="jammer waveform (default: sweep)")
     parser.add_argument("--theme", choices=("day", "night", "high_contrast"), help="default: the one used last")
+    parser.add_argument("--unit", choices=("m", "km", "ft", "NM"), help="for distances, default: the one used last")
+    parser.add_argument("--text-size", choices=("normal", "large", "largest"), help="default: the one used last")
     parser.add_argument("--compact", action="store_true", help="only the chart and the flight recorder")
-    parser.add_argument("--fullscreen", action="store_true")
+    parser.add_argument("--fullscreen", action="store_true", help="fill the screen")
     options = parser.parse_args(arguments)
-    if options.seed is not None and options.seed < 0:
-        parser.error("--seed must be 0 or more")
+    if options.mission is not None and not 0 <= options.mission < 10 ** 9:
+        parser.error("--mission must be from 0 to 999999999")
+    if options.gif and not options.flight:
+        parser.error("--gif needs a saved flight: python -m drone_jammer my.flight --gif my.gif")
     return options
 
 
 def main(arguments=None) -> None:
     options = parse(arguments)
     from .config import Config
-    from .gui.app import App
+    from .flight import Flight, FlightError
     from .simulation import Simulation
+    try:
+        flight = Flight.load(options.flight) if options.flight else None
+        rival = Flight.load(options.compare) if options.compare else None
+    except FlightError as problem:
+        sys.exit(str(problem))
+    if options.gif:
+        from .gui.movie import make_gif
+        count = make_gif(flight, options.gif, options.theme or "day", options.unit or "m", rival)
+        print(f"Wrote {options.gif}, {count} pictures.")
+        return
+
+    from .gui.app import App
     config = Config()
     if options.jammer:
         config.radio.jammer_kind = options.jammer
-    sim = Simulation(config, seed=options.seed)
+    number = options.mission
+    if number is None and rival is not None and flight is None:
+        number = rival.sim.number           # to fly against it
+    sim = Simulation(config, seed=number)
     if options.preset:
         sim.apply_preset(options.preset)
-        sim.reset(np.random.default_rng(options.seed))      # so the obstacles follow the preset too
-    App(sim, theme=options.theme, fullscreen=options.fullscreen, compact=options.compact).run()
+        sim.start(sim.number)               # so the obstacles follow the preset too
+    app = App(sim, theme=options.theme, fullscreen=options.fullscreen, compact=options.compact,
+              hunt=True if options.hunt else None, text_size=options.text_size.capitalize() if options.text_size else None,
+              remember=not (options.preset or options.jammer))
+    if options.unit:
+        app.chart.unit = options.unit
+    if flight:
+        app.open_flight(flight)
+    if rival:
+        app.compare(rival)
+    app.run()
 
 
 if __name__ == "__main__":

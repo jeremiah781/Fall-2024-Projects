@@ -19,18 +19,48 @@ pip install -e .
 python -m drone_jammer
 ```
 
-The autopilot flies first. Touch an arrow key and you have control; `P` hands it back. `N` starts another mission.
+The first time, four short notes explain the chart. The autopilot flies until you click the map or touch an arrow key; `P` hands it back. `N` starts another mission.
 
 | Option | What it does |
 | --- | --- |
-| `--seed 7` | flies the same missions again |
+| `--mission 48213` | flies that mission: always the same map |
+| `--hunt` | hides the jammer, so that you have to find it |
+| `my.flight` | opens a saved flight |
+| `--compare my.flight` | shows a saved flight on the same map while you fly |
+| `my.flight --gif my.gif` | turns a saved flight into a GIF |
 | `--preset easy` | `easy`, `challenging` or `custom` |
 | `--jammer noise` | `sweep`, `noise` or `tone` |
 | `--theme night` | `day`, `night` or `high_contrast` |
 | `--compact` | only the chart and the flight recorder; opening a tab brings the rest |
+| `--text-size large` | `normal`, `large` or `largest`; also in Setup |
 | `--fullscreen` | fills the screen |
 
-Preferences, the mission log (`missions.csv`) and pictures saved with F12 go to `~/.drone_jammer`. Set `DRONE_JAMMER_HOME` to use another folder.
+The window remembers its size, your settings and every mission you finish. All of it is in `~/.drone_jammer`; set `DRONE_JAMMER_HOME` to use another folder.
+
+## Hunt
+
+Press `B` and the jammer disappears from the chart, which now fills in only where you have flown.
+
+![A hunt: three bearing lines cross near the mark](docs/hunt.png)
+
+1. **Take a bearing.** The magenta lobe points at the jammer. `O` rules a line along it.
+2. **Take another from somewhere else.** Click the map to fly there; Shift-click adds more points. The lines cross near the jammer.
+3. **Mark the spot** with a right-click, and move the mark as you learn more.
+4. **Report it** with Enter. Being 40 m off costs half the points, and so does using up the clock.
+
+Close to the jammer GPS fails, and the drone then goes by dead reckoning: it flies to where it *thinks* your point is, and your bearing lines start from where it thinks *it* is.
+
+Every mission has a number, at the bottom right. Type a friend's number there and you both hunt the same jammer.
+
+## Replay, compare, share
+
+The **Record** tab lists the missions you have finished. Choose one to fly it again, watch it, or compare: the earlier flight then flies beside you on the same map. The last 60 flights are kept.
+
+![A trained agent, in blue, against the autopilot](docs/race.gif)
+
+`Ctrl+S` saves the flight on the chart to a file and `Ctrl+G` makes a GIF of it. Drop a flight file on the window to open it, or to compare if it is the mission you are flying. Flight files hold only numbers, never code, so they are safe to open.
+
+A gamepad works if SDL knows it: left stick to fly, right stick for the crosshair, A to mark, X for a bearing, Y to report, B for the autopilot. `V` turns the sound off.
 
 ## Read the chart
 
@@ -57,6 +87,24 @@ import drone_jammer
 env = gym.make("DroneJammer-v0", preset="Challenging")
 observation, info = env.reset(seed=1)
 observation, reward, terminated, truncated, info = env.step(env.action_space.sample())
+```
+
+The seed of an episode is its mission number, so `env.reset(seed=48213)` and mission 48213 in the window are the same map. `env.save_flight("agent")` writes the episode to `agent.flight`.
+
+### An agent in about a minute
+
+```bash
+python examples/train.py
+```
+
+This trains a small network with the simplest policy gradient, using nothing but NumPy, and then opens the window to show it flying. Training takes about 45 seconds. The agent then finds roughly nine jammers in ten on maps it has never seen; now and then it gets stuck behind an obstacle, because it remembers nothing. Then race it:
+
+```bash
+python examples/train.py --mission 1259
+```
+
+```bash
+python -m drone_jammer --mission 1259 --compare examples/agent-1259.flight
 ```
 
 **Presets**: `Easy` has a weak jammer (0 dBm), no moving obstacles, no battery limit and a clear sky. `Challenging` has 8 dBm, 3 m per step, 70 % moving obstacles and a constant storm. `Custom`, the default, has 3 dBm, 2 m per step, 30 % and a changing forecast.
@@ -110,7 +158,9 @@ Two things are exaggerated for the sake of the game: rain and fog weaken the sig
 | `drone_jammer/simulation.py` | the world and its rules |
 | `drone_jammer/field.py`, `radio.py`, `navigation.py`, `weather.py` | propagation, telemetry, GPS and autopilot, weather |
 | `drone_jammer/env.py` | the Gymnasium environment |
+| `drone_jammer/flight.py` | saved flights |
 | `drone_jammer/gui/` | the window |
+| `examples/train.py` | an agent that learns |
 | `tests/` | `pip install -e ".[test]"`, then `pytest` |
 
 [IMPROVEMENTS.md](IMPROVEMENTS.md) lists what was wrong with the original script and what replaced it.

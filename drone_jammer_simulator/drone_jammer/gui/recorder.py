@@ -62,6 +62,17 @@ class Recorder:
         rows = self._table[self._kept[:bisect_right(self._kept, self.index)]]
         return np.vstack([rows[:, 2:4], moment.position]), np.vstack([rows[:, 4:6], moment.estimate])
 
+    def place(self, seconds: float):
+        """``(path, position)`` after so many seconds, for a flight shown beside another."""
+        i = min(max(int(np.searchsorted(self.times, seconds + 1e-6)) - 1, 0), len(self.readings) - 1)
+        position = self._table[i, 2:4].copy()
+        if i + 1 < len(self.readings) and math.isfinite(seconds):
+            begin, end = self.times[i], self.times[i + 1]
+            part = min(max((seconds - begin) / max(end - begin, 1e-9), 0), 1)
+            position += (self._table[i + 1, 2:4] - position) * part
+        rows = self._table[self._kept[:bisect_right(self._kept, i)]]
+        return np.vstack([rows[:, 2:4], position]), position
+
     @property
     def index(self) -> int:
         last = len(self.readings) - 1
@@ -108,11 +119,12 @@ class Recorder:
         time = float(self.times[-1])
         return next((s for s in (30, 60, 120, 180, 300) if time <= 0.92 * s), 60 * math.ceil(time / 60 + 0.4))
 
-    def draw(self, target, rect, edges, ui, speed: float | None, over: bool):
+    def draw(self, target, rect, edges, ui, speed: float | None, over: bool, bare: bool = False, rival=None):
         """Draw the strip and handle its controls.  Returns a new speed, or None.
 
         ``edges`` are the left and right that the rest of the window lines up with.
-        ``speed`` of None means an environment sets the pace; ``over`` that the mission ended.
+        ``speed`` of None means an environment sets the pace; ``over`` that the mission ended;
+        ``bare`` leaves the controls out; ``rival`` is a recorder to compare with.
         """
         pen, theme = ui.pen, ui.theme
         pygame.draw.line(target, theme.ink, rect.topleft, rect.topright)
@@ -120,6 +132,10 @@ class Recorder:
         tall = pen.px(30)
         y = rect.y + pen.px(16)
         left = pygame.Rect(inner.x, y, pen.px(178), tall)
+        if bare:
+            left.width = -pen.px(12)
+            self._draw_body(target, rect, inner, left, y, ui, rival)
+            return None
         live = self.cursor is None
         label = "Pause replay" if self.playing else "Replay flight" if live else "Resume replay"
         if ui.button(target, "play", left, label) and len(self.readings) > 2:
@@ -132,17 +148,20 @@ class Recorder:
         elif speed is not None:
             picked = ui.choice(target, "speed", row, ("1×", "2×", "4×"), f"{speed:g}×")
             new_speed = float(picked[:-1]) if picked else None
+        self._draw_body(target, rect, inner, left, y, ui, rival)
+        return new_speed
 
+    def _draw_body(self, target, rect, inner, left, y, ui, rival) -> None:
+        pen, theme = ui.pen, ui.theme
         right = pygame.Rect(inner.right - pen.px(214), y, pen.px(214), rect.bottom - y - pen.px(12))
         self._draw_allowances(target, right, pen, theme)
         plot = pygame.Rect(left.right + pen.px(62), rect.y + pen.height("tick") + pen.px(12), 0, 0)
         plot.width = right.x - pen.px(34) - plot.x
         plot.height = rect.bottom - pen.px(24) - plot.y
-        self._draw_trace(target, plot, ui, pen, theme)
-        return new_speed
+        self._draw_trace(target, plot, ui, pen, theme, rival)
 
-    def _draw_trace(self, target, plot, ui, pen, theme) -> None:
-        span = self.span()
+    def _draw_trace(self, target, plot, ui, pen, theme, rival) -> None:
+        span = self.span() if rival is None else max(self.span(), rival.span())
 
         def to_x(seconds):
             return plot.x + seconds / span * plot.width
@@ -162,6 +181,12 @@ class Recorder:
             x = to_x(seconds)
             pygame.draw.line(target, theme.quiet, (x, plot.bottom), (x, plot.bottom + pen.px(4)))
             pen.text(target, clock_text(seconds), (x, plot.bottom + pen.px(5)), "tick", theme.quiet, "midtop")
+
+        if rival is not None and len(rival.readings) > 1:
+            stride = max(1, len(rival.readings) // max(1, plot.width))
+            path = np.column_stack([rival.times[::stride] / span * plot.width + plot.x, to_y(rival.levels[::stride])])
+            pygame.draw.lines(target, theme.ink, False, path.tolist(), max(3, pen.px(4)))
+            pygame.draw.lines(target, theme.paper, False, path.tolist(), max(1, pen.px(2)))
 
         # Never more than two points per pixel column.
         stride = max(1, len(self.readings) // max(1, 2 * plot.width))
@@ -219,7 +244,7 @@ class Recorder:
         else:
             rows.append(("Time flown", clock_text(reading.time), None, False))
         for i, (label, value, unit, low) in enumerate(rows):
-            y = rect.y + i * pen.px(38)
+            y = rect.y + i * pen.px(34)
             color = theme.ink
             pen.text(target, label, (rect.x, y), "body", theme.quiet)
             pen.text(target, f"{value}, low" if low else value, (rect.right, y), "strong", color, "topright")

@@ -18,6 +18,9 @@ from .radio import TelemetryFrame, TelemetryLink, effective_cn0
 from .weather import Weather
 
 FLYING, CAPTURED, NO_ENERGY, NO_TIME = "flying", "captured", "battery empty", "out of time"
+REPORTED = "reported"           # a hunter said where the jammer is instead of flying to it
+CLOSE_ENOUGH = 40.0             # m, a report this good counts as found
+MISSIONS = 1_000_000            # missions the window hands out have at most six digits
 
 
 @dataclass
@@ -58,12 +61,20 @@ class Simulation:
         self.link = TelemetryLink(self.config.radio, self.config.world.size)
         self.weather = Weather()
         self.precision = False              # half speed, half the energy per metre
-        self.reset(np.random.default_rng(seed))
+        self.start(int(np.random.default_rng().integers(MISSIONS)) if seed is None else int(seed))
 
     # -- setting up a mission -------------------------------------------------
-    def reset(self, rng: np.random.Generator) -> None:
+    def start(self, number: int) -> None:
+        """Begin the mission with this number: always the same map, jammer and noise."""
+        self.reset(np.random.default_rng(number), number)
+
+    def next_number(self) -> int:
+        """The mission that follows this one, however this one goes."""
+        return self.frame_seed % MISSIONS
+
+    def reset(self, rng: np.random.Generator, number: int | None = None) -> None:
         world = self.config.world
-        self.rng = rng
+        self.rng, self.number = rng, number
         self.frame_seed = int(rng.integers(2 ** 32))
         self.weather.new_day()
         self.position = np.full(2, world.size / 2)
@@ -73,7 +84,8 @@ class Simulation:
         self.field = InterferenceField(world.size, self.jammer, self.config.radio, rng)
         self.navigator = Navigator(self.position, rng)
         self.finder = DirectionFinder(rng)
-        self.autopilot = Autopilot()
+        self.autopilot, self.courier = Autopilot(), Autopilot()     # one hunts, one flies to points
+        self.guess: np.ndarray | None = None        # where a hunter reported the jammer
         self.time, self.distance_flown, self.collisions = 0.0, 0.0, 0
         self.start_distance = float(np.linalg.norm(self.jammer - self.position))
         self.energy = 100.0
@@ -185,8 +197,40 @@ class Simulation:
                                       self.obstacles, 1.6 * world.drone_radius, world.size,
                                       self.time, self.ground_speed)
 
-    def advance(self, dt: float, heading: float | None) -> str:
-        """Move time forward.  ``heading`` is in radians, None hovers.
+    def heading_to(self, point) -> float | None:
+        """Steer to a point around whatever is in the way.  None once it is reached.
+
+        The drone goes by its own idea of where it is: without GPS it ends up beside
+        the point by as much as its dead reckoning is off.
+        """
+        world, gap = self.config.world, np.asarray(point) - self.navigator.estimate
+        distance = float(np.linalg.norm(gap))
+        if distance <= max(4.0, self.ground_speed * max(world.response_time, world.step_dt)):
+            return None
+        reach = float(np.clip(min(3.0 * world.speed, distance), 25, 90))
+        return self.courier.heading(self.position, math.atan2(gap[1], gap[0]), reach, self.obstacles,
+                                    1.6 * world.drone_radius, world.size, self.time, self.ground_speed)
+
+    def report(self, point) -> None:
+        """End a hunt by saying where the jammer is."""
+        if self.status == FLYING:
+            self.guess = np.asarray(point, dtype=float).copy()
+            self.status = self.event = REPORTED
+
+    @property
+    def guess_error(self) -> float:
+        """How far off the report was, in metres.  Finding the jammer in person is spot on."""
+        if self.status == CAPTURED:
+            return 0.0
+        return math.inf if self.guess is None else float(np.linalg.norm(self.guess - self.jammer))
+
+    def hunt_score(self) -> float:
+        """0 to 100: half of it goes in 40 m of error, and half again by the end of the time limit."""
+        spent = min(self.time / self.config.world.mission_time_limit, 1.0)
+        return 100 * 0.5 ** (self.guess_error / 40) * (1 - 0.5 * spent)
+
+    def advance(self, dt: float, heading: float | None, throttle: float = 1.0) -> str:
+        """Move time forward.  ``heading`` is in radians, None hovers; ``throttle`` is 0 to 1.
 
         Returns what happened: '', 'collision' or the reason the mission ended.
         """
@@ -199,7 +243,7 @@ class Simulation:
 
         command = np.zeros(2)
         if heading is not None:
-            command = self.ground_speed * np.array([math.cos(heading), math.sin(heading)])
+            command = throttle * self.ground_speed * np.array([math.cos(heading), math.sin(heading)])
         blend = 1.0 if world.response_time <= 0 else 1 - math.exp(-dt / world.response_time)
         self.velocity += (command - self.velocity) * blend
 

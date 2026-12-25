@@ -128,8 +128,25 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 | 79 | A worker thread read the radio settings while the main thread changed them, and could freeze the window for minutes. | Workers get their own data and only paint pictures. |
 | 80 | Quitting ended Python itself, with success reported even after a crash. | `main_loop()` returns. |
 | 81 | Preference and log files were written to whatever folder you were in. | `~/.drone_jammer`. An environment writes only the log you ask for. |
-| 82 | matplotlib and psutil were required. | numpy, scipy, gymnasium, pygame and contourpy. |
+| 82 | matplotlib and psutil were required. | numpy, scipy, gymnasium, pygame, contourpy and pillow. |
 | 83 | No tests. | A test suite covering the radio, the rules, the environment and the window. |
+
+## Added afterwards
+
+| # | |
+| --- | --- |
+| 84 | **Hunt mode.** The jammer is hidden and the chart fills in as you fly. Bearing lines, a mark and a score make it a game. |
+| 85 | **Click to fly.** The drone goes there around the obstacles; Shift-click adds to the route. |
+| 86 | **Mission numbers.** Shown in the window, typed to fly one, and the same as the seed of an episode. `Z` starts the same mission again. |
+| 87 | **The window remembers** its size, tab, text size, sound, game and every setting of the mission. |
+| 88 | **A record** of all missions with best scores, a plot of how you are doing, and the last 60 flights to watch. |
+| 89 | **Four notes for the first flight.** The drone waits while you read. `F1` shows them again. |
+| 90 | **Text size**, separate from the size of the window. |
+| 91 | **Sound.** A beep quickens and climbs with the jamming; losing and regaining GPS have their own. `V` mutes it. |
+| 92 | **Gamepad**, with any heading and any speed. |
+| 93 | **An example that learns**, in 45 seconds and with NumPy alone. |
+| 94 | **Flight files and GIFs.** Files that cannot carry code; GIFs of about a megabyte. |
+| 95 | **Two flights on one map**, you against yourself, the autopilot or an agent, with the figures side by side. |
 
 ## Left out on purpose
 

@@ -102,6 +102,17 @@ class Pen:
             text = text[:-1]
         return text.rstrip() + "…"
 
+    def wrap(self, text: str, role: str, room: int) -> list[str]:
+        """Break text into lines no wider than ``room``."""
+        lines = [""]
+        for word in text.split():
+            longer = f"{lines[-1]} {word}".strip()
+            if self.width(longer, role) <= room or not lines[-1]:
+                lines[-1] = longer
+            else:
+                lines.append(word)
+        return lines
+
     # -- symbols --------------------------------------------------------------
     def symbol(self, key, size, paint, factor=4):
         """``paint(surface, factor)`` on an oversized canvas, scaled down and cached."""
