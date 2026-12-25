@@ -44,7 +44,7 @@ def ruled_lines(app) -> list:
 
     The one place here that knows how the window keeps them.
     """
-    return [(float(origin[0]), float(origin[1]), float(angle)) for origin, angle in app.session.bearings]
+    return [(float(origin[0]), float(origin[1]), float(angle)) for origin, angle, _ in app.session.bearings]
 
 
 def crossing(lines, size: float):

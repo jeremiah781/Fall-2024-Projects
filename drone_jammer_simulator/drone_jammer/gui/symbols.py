@@ -104,6 +104,15 @@ def mark(pen: Pen, target, center, color, rim, size=34):
     pen.stamp(target, pen.symbol(("mark", color, rim), pen.px(size), paint), center)
 
 
+def fix(pen: Pen, target, center, color, rim, size=24):
+    """Where two bearing lines ruled at one moment cross: the small circle a navigator draws round a fix."""
+    def paint(big, f):
+        middle, unit = big.get_width() / 2, big.get_width() / 24
+        for shade, extra in ((rim, 1.6), (color, 0.0)):
+            pygame.draw.circle(big, shade, (middle, middle), (8 + extra) * unit, round((2.4 + 2 * extra) * unit))
+    pen.stamp(target, pen.symbol(("fix", color, rim), pen.px(size), paint), center)
+
+
 def rose(pen: Pen, target, center, color, halo, radius=86):
     """The compass rose printed around radio beacons on aviation charts."""
     size = pen.px(2 * radius + 44)
@@ -131,13 +140,16 @@ def rose(pen: Pen, target, center, color, halo, radius=86):
                  "tick", color, "center", halo=halo)
 
 
-def bearing_lobe(target, center, bearing, spread, inner, outer, color, halo):
-    """What the direction finder hears: long and thin when sure, fat when not."""
+def bearing_lobe(target, center, bearing, spread, inner, outer, color, halo, steps=32):
+    """What the direction finder hears: long and thin when sure, fat when not.
+
+    ``steps`` is how many points outline each half; a small lobe needs fewer.
+    """
     sharpness = 1 / max(1 - math.cos(min(spread * 1.6, 1.2)), 0.004)
     points = []
     half = math.radians(100)
-    for step in range(-32, 33):
-        off = half * (step / 32) ** 3 if abs(step) > 0 else 0.0
+    for step in range(-steps, steps + 1):
+        off = half * (step / steps) ** 3 if abs(step) > 0 else 0.0
         gain = max(math.cos(off), 0.0) ** min(sharpness, 90)
         r = inner + (outer - inner) * gain
         a = bearing + off

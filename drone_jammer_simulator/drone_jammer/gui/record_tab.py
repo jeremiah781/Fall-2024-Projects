@@ -6,6 +6,7 @@ import math
 import pygame
 
 from ..flight import Flight, FlightError
+from . import symbols
 from .record import Record
 from .recorder import clock_text
 from .theme import mix
@@ -98,6 +99,8 @@ class RecordTab:
             at = (plot.x + (i + 0.5) * gap, to_y(entry.score))
             r = pen.px(5 if entry is self.chosen else 4)
             pen.disc(target, at, r, theme.nav if entry.found else theme.paper, theme.nav, 1.6)
+            if entry.drones > 1:        # a small dot beside it: a wingman flew along
+                pen.disc(target, (at[0] + r + pen.px(3), at[1] - r - pen.px(1)), pen.px(2), theme.nav)
             away = math.dist(at, ui.mouse)
             if away < reach:
                 near, reach = (entry, at), away
@@ -107,7 +110,9 @@ class RecordTab:
             pygame.draw.circle(target, theme.ink, [round(v) for v in at], pen.px(8), max(1, pen.px(1.4)))
             if clicked:
                 self.chosen = entry
-            return f"Mission {entry.mission} on {say_when(entry.when)}: score {whole(entry.score)}, {self._result(entry).lower()}."
+            pair = ", two drones" if entry.drones > 1 else ""
+            return (f"Mission {entry.mission} on {say_when(entry.when)}: score {whole(entry.score)}, "
+                    f"{self._result(entry).lower()}{pair}.")
         return None if all(e.found for e in shown) else "Hollow dots: the jammer was not found." if over else None
 
     def _result(self, entry) -> str:
@@ -143,6 +148,10 @@ class RecordTab:
                 else:
                     ends = columns[[c[0] for c in columns].index(name) + 1][1]
                     room = round((ends - part) * rect.width) - pen.px(8)
+                    if name == "Result" and entry.drones > 1:       # two small drones at the end of the column
+                        room -= pen.px(34)
+                        self._show_pair(target, (line.x + ends * rect.width - pen.px(30), line.centery),
+                                        theme.paper if chosen else theme.nav, theme.ink if chosen else theme.paper)
                     pen.text(target, pen.fit(words, "body", room), (line.x + pen.px(8) + part * rect.width, line.centery),
                              "body", ink, "midleft")
             if clicked:
@@ -152,6 +161,12 @@ class RecordTab:
             pygame.draw.rect(target, theme.rule, track)
             pygame.draw.rect(target, theme.quiet, (track.x, track.y + track.height * self._offset // len(entries), track.width,
                                                    max(pen.px(8), track.height * count // len(entries))))
+
+    def _show_pair(self, target, at, color, rim) -> None:
+        """The mark of a mission flown with a wingman: the drone and, smaller, a second one."""
+        pen = self.app.pen
+        symbols.drone(pen, target, at, math.pi / 2, color, rim, 18)
+        symbols.drone(pen, target, (at[0] + pen.px(15), at[1] + pen.px(2)), math.pi / 2, color, rim, 14)
 
     def _draw_buttons(self, target, rect) -> None:
         """What can be done with the chosen mission, or with the flight on the chart."""
@@ -163,7 +178,8 @@ class RecordTab:
         elif path is None:
             words = f"Mission {entry.mission}. Its recording was cleared away, but it can be flown again."
         else:
-            words = f"Mission {entry.mission}, flown on {say_when(entry.when)} with {entry.difficulty.lower()} settings."
+            flown = "flown by two drones" if entry.drones > 1 else "flown"
+            words = f"Mission {entry.mission}, {flown} on {say_when(entry.when)} with {entry.difficulty.lower()} settings."
         pen.text(target, pen.fit(words, "note", rect.width), rect.topleft, "note", theme.quiet)
         y, gap, tall = rect.y + pen.height("note") + pen.px(4), pen.px(8), pen.px(29)
         third = (rect.width - 2 * gap) // 3
@@ -251,8 +267,9 @@ class RecordTab:
                 pen.text(target, figure(flight), (x, y), "body", theme.ink, "topright")
 
     def _ending(self, flight) -> str:
+        pair = ", two drones" if flight.sim.config.world.drones > 1 else ""       # which makes a hunt easier
         if flight.outcome == "flying":
-            return "In the air"
+            return "In the air" + pair
         if flight.outcome == "reported":
-            return f"{say_distance(flight.sim.guess_error, self.app.chart.unit)} off"
-        return OUTCOMES.get(flight.outcome, flight.outcome)
+            return f"{say_distance(flight.sim.guess_error, self.app.chart.unit)} off{pair}"
+        return OUTCOMES.get(flight.outcome, flight.outcome) + pair

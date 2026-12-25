@@ -5,15 +5,16 @@ import pytest
 
 from drone_jammer.config import WEATHER_STATES, Config
 from drone_jammer.geometry import chord_lengths, distance_to_rects, path_blocked
-from drone_jammer.simulation import CAPTURED, FLYING, NO_ENERGY, NO_TIME, Simulation
+from drone_jammer.navigation import fix
+from drone_jammer.simulation import CAPTURED, FLYING, NO_ENERGY, NO_TIME, WING_SPAN, Simulation
 
 
-def empty_field(**world) -> Simulation:
+def empty_field(seed=0, **world) -> Simulation:
     config = Config()
     config.world.min_obstacles = config.world.max_obstacles = 0
     for name, value in world.items():
         setattr(config.world, name, value)
-    sim = Simulation(config, seed=0)
+    sim = Simulation(config, seed=seed)
     sim.weather.set_state("Sunny")
     return sim
 
@@ -268,3 +269,140 @@ def test_the_battery_never_reads_below_empty():
     sim.jammer, sim.energy = sim.position + [11.0, 0.0], 0.05
     sim.advance(0.1, 0.0)
     assert sim.status == CAPTURED and sim.energy == 0
+
+
+# -- the wingman ---------------------------------------------------------------------
+def two_drones(seed, preset="Custom", **world) -> Simulation:
+    config = Config()
+    config.world.drones = 2
+    for name, value in world.items():
+        setattr(config.world, name, value)
+    sim = Simulation(config, seed=seed)
+    sim.apply_preset(preset)
+    sim.start(seed)
+    return sim
+
+
+@pytest.mark.parametrize("dt", [0.1, 1 / 60])
+def test_the_wingman_holds_its_station_on_open_ground(dt):
+    for seed in range(6):
+        sim, k = empty_field(seed, drones=2), 0
+        while sim.status == FLYING and sim.distance > 200:
+            if k % round(0.1 / dt) == 0:
+                heading = sim.autopilot_heading()
+            sim.advance(dt, heading)
+            k += 1
+            between, sight = sim.wing.position - sim.position, sim.jammer - sim.position
+            skew = math.degrees(math.atan2(between[1], between[0]) - math.atan2(sight[1], sight[0]))
+            assert np.linalg.norm(between) == pytest.approx(WING_SPAN, abs=20), seed
+            assert abs(abs(skew) % 180 - 90) < 20, seed         # abeam: the baseline lies across the line of sight
+
+
+def test_the_wingman_stands_still_beside_a_lead_that_hovers():
+    for seed in range(5):
+        sim = empty_field(seed, drones=2)
+        sim.jammer = np.array([900.0, 500.0])               # far enough for GPS to hold
+        sim._sense(0.0, np.zeros(2))
+        sim.wing = sim._launch_wingman()
+        began, idle = sim.wing.position.copy(), 0
+        for _ in range(300):
+            sim.advance(0.1, None)
+            idle += not sim.wing.command.any()
+            assert np.linalg.norm(sim.wing.position - began) < 15, seed
+        assert idle > 150, seed                             # it does not chase every flutter of the bearing
+
+
+@pytest.mark.parametrize("preset", ["Custom", "Challenging"])
+def test_the_wingman_never_enters_an_obstacle(preset):
+    """Measured on missions 0 to 99 of both presets: it came no nearer to one than 5.0002 m, which is its radius."""
+    for seed in range(12):
+        sim = two_drones(seed, preset)
+        radius = sim.config.world.drone_radius
+        while sim.status == FLYING:
+            sim.advance(0.1, sim.autopilot_heading())
+            if len(sim.obstacles):
+                assert distance_to_rects(sim.wing.position, sim.obstacles).min() > radius - 1e-6, seed
+            assert np.all((sim.wing.position >= radius - 1e-6) & (sim.wing.position <= 1000 - radius + 1e-6))
+
+
+def test_the_wingman_takes_nothing_from_the_dice_of_the_mission():
+    def flight(drones):
+        config = Config()
+        # Obstacles that stand still: one that moves makes way for either drone.
+        config.world.drones, config.world.dynamic_obstacle_ratio = drones, 0.0
+        sim, rows = Simulation(config, seed=4), []
+        for _ in range(150):
+            sim.advance(0.1, sim.autopilot_heading())
+            rows.append((*sim.position, *sim.navigator.estimate, sim.jammer_dbm, sim.finder.bearing, sim.energy))
+        return np.array(rows)
+    assert Simulation(seed=4).wing is None
+    assert np.array_equal(flight(1), flight(2))         # the lead flies the very same flight with a wingman beside it
+
+
+def test_only_the_lead_finds_a_transmitter():
+    sim = empty_field(drones=2)
+    sim.jammer = sim.wing.position + [3.0, 0.0]         # right under the wingman
+    for _ in range(100):
+        sim.advance(0.1, None)
+    assert sim.status == FLYING and sim.active.all() and sim.collisions == 0
+    assert np.linalg.norm(sim.wing.position - sim.jammer) > 50      # it went to its new station meanwhile,
+    assert sim.energy > 99                                          # and not on the battery
+
+
+def test_each_drone_turns_to_the_transmitter_it_hears_best():
+    sim = empty_field(drones=2, jammers=2)
+    aside = (sim.wing.position - sim.position) / WING_SPAN
+    sim.jammers[:] = sim.position - 120 * aside, sim.wing.position + 120 * aside       # one beyond each drone
+    sim._sense(0.0, np.zeros(2))
+    sim._sense(0.0, np.zeros(2), sim.wing)
+    assert (sim.loudest, sim.wing.loudest) == (0, 1)
+    assert sim.wing.finder.bearing == pytest.approx(math.atan2(aside[1], aside[0]) % (2 * math.pi))
+    assert sim.reading().wing.bearing == sim.wing.finder.bearing and sim.reading().bearing != sim.wing.finder.bearing
+
+
+def test_the_wingman_changes_sides_for_room_and_only_once():
+    sim = empty_field(drones=2, use_energy=False)
+    sim.jammer = np.array([950.0, 500.0])
+    sim._sense(0.0, np.zeros(2))
+    sim.wing = sim._launch_wingman()
+    assert sim.wing.side == 1                           # north of a lead that looks east
+    sides = []
+    for k in range(500):                                # the lead goes north until that side is off the field
+        sim.advance(0.1, math.pi / 2 if sim.position[1] < 900 else None)
+        sides.append(sim.wing.side)
+    assert sides[-1] == -1 and np.count_nonzero(np.diff(sides)) == 1
+    assert np.linalg.norm(sim.wing.position - sim.position) == pytest.approx(WING_SPAN, abs=20)
+    assert sim.wing.position[1] < sim.position[1]
+
+
+def test_two_lines_cross_at_a_fix_only_where_they_can():
+    north_east, north_west = math.radians(45), math.radians(135)
+    assert fix((0, 0), north_east, (100, 0), north_west, 1000) == pytest.approx([50, 50])
+    assert fix((0, 0), north_east, (100, 0), north_east + math.radians(14), 1000) is None      # too nearly side by side
+    assert fix((0, 0), north_west, (100, 0), north_east, 1000) is None                          # they part
+    assert fix((0, 900), north_east, (100, 900), north_west, 1000) == pytest.approx([50, 950])
+    assert fix((0, 960), north_east, (100, 960), north_west, 1000) is None                      # beyond the field
+
+
+def test_one_press_of_two_drones_gives_a_fix_near_the_jammer():
+    """Measured on missions 0 to 99: a fix in 69 of them, half of those within 109 m of the jammer."""
+    errors, tries = [], 24
+    for seed in range(tries):
+        sim = two_drones(seed, use_energy=False)
+        jammer = sim.jammer.copy()
+        back = math.atan2(sim.position[1] - jammer[1], sim.position[0] - jammer[0])
+        for turn in sorted(np.radians(np.arange(-180, 180, 10)), key=abs):      # a free place 400 m from the jammer
+            place = jammer + 400 * np.array([math.cos(back + turn), math.sin(back + turn)])
+            if 60 < place.min() and place.max() < 940 and distance_to_rects(place, sim.obstacles).min() > 30:
+                break
+        heading = 0.0
+        while heading is not None and sim.time < 120:
+            heading = sim.heading_to(place)
+            sim.advance(0.1, heading)
+        for _ in range(80):                             # the wingman takes up its station
+            sim.advance(0.1, None)
+        wing = sim.wing
+        where = fix(sim.navigator.estimate, sim.finder.bearing, wing.navigator.estimate, wing.finder.bearing, 1000)
+        if where is not None:
+            errors.append(np.linalg.norm(where - jammer))
+    assert len(errors) > tries / 2 and np.median(errors) < 160

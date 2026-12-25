@@ -324,3 +324,16 @@ def test_the_direction_finder_goes_with_the_other_options():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         check_env(DroneJammerEnv(direction_finder=True), skip_render_check=True)
+
+
+def test_a_wingman_in_the_environment():
+    alone, pair = DroneJammerEnv(spectrogram=False), DroneJammerEnv(drones=2, spectrogram=False)
+    (lonely, told), (observation, info) = alone.reset(seed=1), pair.reset(seed=1)
+    assert np.array_equal(lonely, observation) and "wing_pos" not in told       # what the agent sees stays as it was
+    assert np.linalg.norm(info["wing_pos"] - info["drone_pos"]) == pytest.approx(150, abs=1)
+    before = info["wing_pos"]
+    observation, _, _, _, info = pair.step(3)
+    assert pair.observation_space.contains(observation) and not np.array_equal(info["wing_pos"], before)
+    assert info["wing_bearing"] == pair.sim.wing.finder.bearing and 0 <= info["wing_bearing"] < 2 * np.pi
+    with pytest.raises(ValueError, match="drones must be 1 or 2"):
+        DroneJammerEnv(drones=3)

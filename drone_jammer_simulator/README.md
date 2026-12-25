@@ -31,6 +31,7 @@ The first time, the window takes you through a first hunt: five cards on the cha
 | `my.flight --gif my.gif` | turns a saved flight into a GIF |
 | `--preset easy` | `easy`, `challenging` or `custom` |
 | `--jammer noise` | `sweep`, `noise` or `tone` |
+| `--drones 2` | adds a wingman: a second drone that takes bearings of its own |
 | `--theme night` | `day`, `night` or `high_contrast` |
 | `--compact` | only the chart and the flight recorder; opening a tab brings the rest |
 | `--text-size large` | `normal`, `large` or `largest`; also in Setup |
@@ -75,6 +76,8 @@ The skill is to find the jammer from a distance: flying right onto it also ends 
 Close to the jammer GPS fails, and the drone then goes by dead reckoning: it flies to where it *thinks* your point is, and your bearing lines start from where it thinks *it* is.
 
 Setup can hide two or three jammers, to be reported one after the other, and set them on the move, which makes old bearing lines go stale.
+
+**A wingman.** One bearing line says which way the jammer lies, not how far. Setup can add a second drone, the wingman (`--drones 2`). It flies itself, 150 m to one side of yours and across the direction of the jammer, and it has a direction finder of its own; the chart fills in around it too. `O` then rules a line from each drone at the same moment, and a blue ring marks where the two cross. That ring is a first idea, not an answer. From 400 m two presses in three give one, and half of those rings lie within about 115 m of the jammer, which is what two lines ruled 150 m apart by one drone give, without the flying in between. From 250 m half lie within 60 m, and the middle of the rings of five presses within 40 m. The wingman finds nothing by itself and uses no battery. Today's hunt is always flown alone, and the Record tab marks the missions that had a wingman.
 
 **The first hunt** takes a new user through these steps on one friendly map, a card at a time: mission 8437 with the easy settings, whatever your own are. `F1` flies it again, and so does a button in the Legend tab. It is practice: it is not kept in the Record tab and sets no best, and your settings are back when it is over. A start that asks for something else (a flight file, `--mission`, `--daily`, `--compare` or `--hunt`) leaves it for the next time, and so does the compact window.
 
@@ -151,7 +154,7 @@ python -m drone_jammer --mission 1259 --compare examples/agent-1259.flight
 
 `direction_finder=True` appends three numbers, which makes 4513: the cosine and sine of the bearing that the drone's direction-finding antenna measures, and how sure the antenna is, from 1 down to 0 at a spread of 60° or more. This is the instrument the autopilot flies by, and it is a measurement, never the truth: a few degrees off most of the time, more where the signal is weak or a wall is in the way. With several jammers it points at the loudest.
 
-`spectrogram=False` leaves the radio picture out: 16 numbers remain and a step takes a third of the time, which suits agents that are told where the jammer is. `jammers=2` or `3` hides several, and `jammer_speed=3.0` sets them wandering; the jammer in the observation is then the nearest that is still sending.
+`spectrogram=False` leaves the radio picture out: 16 numbers remain and a step takes a third of the time, which suits agents that are told where the jammer is. `jammers=2` or `3` hides several, and `jammer_speed=3.0` sets them wandering; the jammer in the observation is then the nearest that is still sending. `drones=2` adds the wingman, which keeps station by itself: the observation stays as it is, and `info` gains `wing_pos` and `wing_bearing`, the bearing the wingman measures, in radians.
 
 **Episode end**: `terminated` when every jammer is reached or the battery is empty; `truncated` when the mission clock runs out after 300 s (3,000 steps), or after `max_episode_steps` if you set it. `gym.make(..., max_episode_steps=500)` also cuts the episode, but from outside: the time left still counts to 300 s and there is no `mission` summary. `DroneJammerEnv(max_episode_steps=500)` gives you both.
 

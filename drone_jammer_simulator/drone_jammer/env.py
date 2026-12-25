@@ -42,7 +42,9 @@ class DroneJammerEnv(gym.Env):
 
     ``spectrogram=False`` leaves the radio picture out: 16 numbers remain, and a step
     takes a third of the time.  With several jammers, the one in the observation
-    is the closest that is still sending.
+    is the closest that is still sending.  ``drones=2`` adds a wingman that keeps
+    station beside the drone: the observation stays as it is, and ``info`` gains
+    ``wing_pos`` and ``wing_bearing``, the bearing the wingman measures in radians.
 
     ``direction_finder=True`` appends what the drone's direction-finding antenna
     measures: the cosine and sine of the bearing to the loudest jammer, and how sure
@@ -54,7 +56,7 @@ class DroneJammerEnv(gym.Env):
     after ``max_episode_steps``, if you set it.
 
     **Arguments that overlap** ``config`` is copied, never changed.  ``space_size``,
-    ``velocity``, ``gps_freq``, ``jammer_kind``, ``jammers`` and ``jammer_speed`` override it when given, and
+    ``velocity``, ``gps_freq``, ``jammer_kind``, ``jammers``, ``jammer_speed`` and ``drones`` override it when given, and
     ``velocity`` also overrides the speed of a ``preset``.  A field larger than a
     kilometre gets a proportionally larger battery and time allowance.
     """
@@ -67,7 +69,8 @@ class DroneJammerEnv(gym.Env):
                  seed: int | None = None, use_logging: bool = False, frame_stack: int = 1,
                  max_episode_steps: int | None = None, reveal_state: bool = True,
                  jammer_kind: str | None = None, jammers: int | None = None,
-                 jammer_speed: float | None = None, spectrogram: bool = True, preset: str | None = None,
+                 jammer_speed: float | None = None, drones: int | None = None,
+                 spectrogram: bool = True, preset: str | None = None,
                  direction_finder: bool = False,
                  log_path: str = "training_log.csv", config: Config | None = None):
         if render_mode not in (None, *self.metadata["render_modes"]):
@@ -82,6 +85,8 @@ class DroneJammerEnv(gym.Env):
             raise ValueError(f"jammers must be 1, 2 or 3, not {jammers}")
         if jammer_speed is not None and not 0 <= jammer_speed <= 10:
             raise ValueError(f"jammer_speed must be from 0 to 10 m/s, not {jammer_speed:g}")
+        if drones not in (None, 1, 2):
+            raise ValueError(f"drones must be 1 or 2, not {drones}")
         if velocity is not None and velocity <= 0:
             raise ValueError(f"velocity must be more than 0 m per step, not {velocity:g}")
         if frame_stack < 1 or (max_episode_steps is not None and max_episode_steps < 1):
@@ -102,6 +107,8 @@ class DroneJammerEnv(gym.Env):
             config.world.jammers = int(jammers)
         if jammer_speed is not None:
             config.world.jammer_speed = float(jammer_speed)
+        if drones is not None:
+            config.world.drones = int(drones)
         self.spectrogram = spectrogram
         self.direction_finder = direction_finder
         self.render_mode = render_mode
@@ -268,6 +275,8 @@ class DroneJammerEnv(gym.Env):
             "fix_error": reading.fix_error, "bit_errors": frame.bit_errors if frame else None, "energy": sim.energy,
             "time": sim.time, "drone_pos": sim.position.copy(), "jammer_pos": sim.jammer.copy(),
             "jammers_left": int(sim.active.sum()), "event": sim.event, "intrinsic_reward": 0.0}
+        if sim.wing is not None:
+            info.update(wing_pos=sim.wing.position.copy(), wing_bearing=sim.wing.finder.bearing)
         return np.concatenate(self._frames), info
 
     def _time_left(self) -> float:

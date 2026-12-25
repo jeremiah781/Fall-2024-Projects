@@ -12,6 +12,7 @@ from ..field import weather_loss_db
 from ..radio import jam_to_signal_limit
 from ..simulation import CAPTURED, CLOSE_ENOUGH, FLYING, NO_ENERGY, REPORTED
 from . import symbols
+from .chart import WING_SYMBOL
 from .draw import dashes, polygon, polyline, stroke
 from .preferences import TEXT_SIZES
 from .record_tab import RecordTab
@@ -278,11 +279,14 @@ class Panel:
         return pygame.Rect(left, y, rect.right - left, tall)
 
     def _slide(self, target, rect, y, label, value, low, high, step, words, live=None):
+        return self._slide_in(target, self._row(target, rect, y, label), label, value, low, high, step, words, live)
+
+    def _slide_in(self, target, space, name, value, low, high, step, words, live=None, room=96):
+        """A slider in ``space`` with its value in words at the right, which gets ``room`` of it."""
         pen = self.app.pen
-        space = self._row(target, rect, y, label)
         pen.text(target, words, (space.right, space.centery), "body", self.app.theme.ink, "midright")
-        space.width -= pen.px(96)
-        return self.app.ui.slider(target, label, space, value, low, high, step, live)
+        scale = pygame.Rect(space.x, space.y, space.width - pen.px(room), space.height)
+        return self.app.ui.slider(target, name, scale, value, low, high, step, live)
 
     # -- weather ----------------------------------------------------------------------
     def _draw_weather(self, target, rect, reading) -> None:
@@ -385,6 +389,13 @@ class Panel:
         if picked:
             app.apply_preset(picked)
         y += line
+        space = self._row(target, rect, y, "Drones")        # the right half of this row is kept free
+        half = space.width // 2
+        picked = ui.choice(target, "drones", pygame.Rect(space.x, y, half - pen.px(16), space.height), (1, 2), world.drones)
+        if picked and picked != world.drones:
+            app.set_drones(picked)
+            return
+        y += line
         value = self._slide(target, rect, y, "Drone speed", world.speed, 5, 40, 1, f"{world.speed:.0f} m/s")
         if value is not None:
             world.velocity = value * world.step_dt
@@ -395,7 +406,6 @@ class Panel:
             sim.set_dynamic_ratio(value / 100)
         y += line
         space = self._row(target, rect, y, "Limits")
-        half = space.width // 2
         world.use_energy = ui.tick_box(target, "battery", pygame.Rect(space.x, y, half, space.height),
                                        "Battery", world.use_energy)
         world.use_time = ui.tick_box(target, "time", pygame.Rect(space.x + half, y, half, space.height),
@@ -422,14 +432,14 @@ class Panel:
         if picked:
             app.set_waveform(picked.lower())
         y += line
-        value = self._slide(target, rect, y, "Telemetry rate", radio.symbol_rate, 500, 4000, 100,
-                            f"{radio.symbol_rate:.0f} bit/s")
+        space = self._row(target, rect, y, "Telemetry")      # two short scales: how fast, and on which carrier
+        value = self._slide_in(target, pygame.Rect(space.x, y, half - pen.px(16), space.height), "Telemetry rate",
+                               radio.symbol_rate, 500, 4000, 100, f"{radio.symbol_rate:.0f} bit/s", room=92)
         if value is not None and value != radio.symbol_rate:
             radio.symbol_rate = value
             app.retune()
-        y += line
-        value = self._slide(target, rect, y, "Telemetry carrier", radio.carrier_freq / 1e3, 5, 45, 1,
-                            f"{radio.carrier_freq / 1e3:.0f} kHz")
+        value = self._slide_in(target, pygame.Rect(space.x + half, y, space.width - half, space.height), "Telemetry carrier",
+                               radio.carrier_freq / 1e3, 5, 45, 1, f"{radio.carrier_freq / 1e3:.0f} kHz", room=64)
         if value is not None and value * 1e3 != radio.carrier_freq:
             radio.carrier_freq = value * 1e3
             app.retune()
@@ -496,7 +506,8 @@ class Panel:
     def _draw_legend(self, target, rect) -> None:
         pen, ui = self.app.pen, self.app.ui
         entries = (
-            ("Drone", self._show_drone), ("Where it thinks it is", self._show_belief),
+            ("Drone", self._show_drone), ("Wingman, second drone", self._show_wingman),
+            ("Where it thinks it is", self._show_belief),
             ("Path flown and believed", self._show_paths), ("Compass, 3 means 030°", self._show_compass),
             ("Jammer", self._show_jammer), ("Direction of the signal", self._show_bearing),
             ("Edge of usable GPS", self._show_limit), ("Height lines, every 5 dB", self._show_contours),
@@ -578,6 +589,12 @@ class Panel:
 
     def _show_drone(self, target, x, y) -> None:
         symbols.drone(self.app.pen, target, (x, y), math.pi / 2, self.app.theme.nav, self.app.theme.paper)
+
+    def _show_wingman(self, target, x, y) -> None:
+        pen, theme = self.app.pen, self.app.theme
+        at = (x - pen.px(6), y + pen.px(3))
+        symbols.bearing_lobe(target, at, math.radians(20), math.radians(9), pen.px(8), pen.px(24), theme.jam, theme.land[2])
+        symbols.drone(pen, target, at, math.pi / 2, theme.nav, theme.paper, WING_SYMBOL)
 
     def _show_belief(self, target, x, y) -> None:
         symbols.drone(self.app.pen, target, (x, y), math.pi / 2, self.app.theme.nav, self.app.theme.paper, 28, hollow=True)

@@ -18,7 +18,7 @@ from .config import JAMMER_KINDS, WEATHER_PARAMS, WEATHER_STATES, Config, RadioC
 from .field import GRID_NODES
 from .navigation import DEGRADED, LOCKED, LOST
 from .radio import jam_to_signal_limit
-from .simulation import CAPTURED, CLOSE_ENOUGH, FLYING, NO_ENERGY, NO_TIME, REPORTED, Find, Reading, Simulation
+from .simulation import CAPTURED, CLOSE_ENOUGH, FLYING, NO_ENERGY, NO_TIME, REPORTED, Find, Reading, Simulation, WingReading
 
 SUFFIX = ".flight"
 VERSION = 2                     # 2 added several jammers that may move
@@ -27,6 +27,7 @@ ENDINGS = (FLYING, CAPTURED, NO_ENERGY, NO_TIME, REPORTED)
 EVENTS = ("", "collision", *ENDINGS[1:], "found")
 NUMBERS = ("time", "distance", "jammer_dbm", "cn0", "bearing", "bearing_spread", "energy", "hour")
 PAIRS = ("position", "estimate", "velocity", "wind")
+WING = tuple(field.name for field in fields(WingReading))       # of the second drone, each stored as "wing_..."
 
 
 def replace_file(path: Path, write) -> None:
@@ -70,6 +71,8 @@ class Frozen:
             event=np.array([EVENTS.index(r.event) for r in readings], dtype=np.uint8),
             state=np.array([WEATHER_STATES.index(r.weather_state) for r in readings], dtype=np.uint8),
             weather=np.array([[r.weather[k] for k in WEATHER_PARAMS] for r in readings]))
+        if readings[0].wing is not None:
+            arrays.update({f"wing_{name}": np.array([getattr(r.wing, name) for r in readings]) for name in WING})
         replace_file(path, lambda file: np.savez_compressed(file, **arrays))     # a file object, or NumPy adds ".npz"
         return path
 
@@ -176,7 +179,9 @@ class Flight:
             raise FlightError("The flight is damaged: there is too much in it.")
         config = Config(*(_section(kind, about["config"][name])
                           for name, kind in (("world", WorldConfig), ("radio", RadioConfig), ("rewards", Rewards))))
+        wings = _wing_readings(data, count, config.world.size) if config.world.drones > 1 else [None] * count
         readings = [Reading(
+            wing=wings[i],
             index=int(data["index"][i]), gps=GPS_STATES[data["gps"][i]], event=EVENTS[data["event"][i]],
             weather_state=WEATHER_STATES[data["state"][i]],
             weather=dict(zip(WEATHER_PARAMS, data["weather"][i].tolist())),
@@ -205,6 +210,11 @@ class Flight:
         sim.navigator.estimate, sim.navigator.status = last.estimate.copy(), last.gps
         sim.navigator.cn0 = sim.cn0 = last.cn0
         sim.finder.bearing, sim.finder.spread = last.bearing, last.bearing_spread
+        if last.wing is not None:
+            wing, shown = sim.wing, last.wing
+            wing.position, wing.velocity, wing.jammer_dbm = shown.position.copy(), shown.velocity.copy(), shown.jammer_dbm
+            wing.navigator.estimate = shown.estimate.copy()
+            wing.finder.bearing, wing.finder.spread = shown.bearing, shown.bearing_spread
         sim.time, sim.energy, sim.distance = last.time, last.energy, last.distance
         sim.jammer_dbm, sim.last_reading = last.jammer_dbm, last
         sim.weather.now, sim.weather.target = dict(last.weather), dict(last.weather)
@@ -227,9 +237,24 @@ def _bring_up_to_date(data: dict, about: dict) -> None:
         about["finds"].append([0, float(data["time"][-1]), error, guess, float(data["distance"].min())])
 
 
+def _wing_readings(data: dict, count: int, size: float) -> list:
+    """The second drone at every reading.  A flight with two drones has to say where the second one was."""
+    shapes = {name: (count, 2) if name in PAIRS else (count,) for name in WING}
+    parts = {name: data.get(f"wing_{name}") for name in WING}
+    if any(part is None or part.shape != shapes[name] or not np.isfinite(part).all() for name, part in parts.items()):
+        raise FlightError("The flight is damaged: it does not say where its second drone was.")
+    # Dead reckoning strays off the field, on a small one by several times its size, but not by a hundred:
+    # the chart has to draw these places.
+    if any(np.abs(parts[name] - size / 2).max() > 100 * size for name in ("position", "estimate")):
+        raise FlightError("The flight is damaged: its second drone is nowhere near the field.")
+    return [WingReading(*(parts[name][i] if name in PAIRS else float(parts[name][i]) for name in WING))
+            for i in range(count)]
+
+
 # Settings that may be zero or negative, and the whole numbers: the range each may have.
 # Every other number has to lie within a hundredth and a hundred times its usual value.
 LIMITS = {"bits_per_coordinate": (1, 64), "min_obstacles": (0, 200), "max_obstacles": (0, 200), "jammers": (1, 3),
+          "drones": (1, 2),
           "response_time": (0, 30), "dynamic_obstacle_ratio": (0, 1), "jammer_speed": (0, 100),
           "shadow_std": (0, 400), "wall_loss_db": (0, 1400)}
 

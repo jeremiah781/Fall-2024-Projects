@@ -1,5 +1,6 @@
 """Everything a person does in the window: hunting, clicking, comparing, listening."""
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import pytest
 
 from drone_jammer import DroneJammerEnv, Flight, Simulation
 from drone_jammer.__main__ import main, parse
-from drone_jammer.gui import crash, gamepad, sound
+from drone_jammer.gui import crash, gamepad, sound, symbols
 from drone_jammer.gui.app import App, Pacer, daily_number, miss_distance
 from drone_jammer.gui.record import Record
 from drone_jammer.simulation import CAPTURED, FLYING, REPORTED
@@ -785,3 +786,181 @@ def test_a_hunt_ends_with_a_debrief(app):
     app.recorder.cursor = 0.0
     app.new_mission()
     assert not app.session.debrief
+
+
+# -- a wingman -----------------------------------------------------------------------------
+@pytest.fixture
+def pair(app):
+    """The same window in a hunt, with a wingman."""
+    app.sim.config.world.drones = 2
+    app.set_hunt(True)
+    return app
+
+
+def aim(app, place):
+    """Turn both antennas to one place."""
+    for drone in (app.sim, app.sim.wing):
+        gap = place - drone.navigator.estimate
+        drone.finder.bearing = math.atan2(gap[1], gap[0])
+
+
+def ahead(app, metres=300.0):
+    """A place on the field in front of the two drones, as far from the one as from the other."""
+    lead, wing = app.sim.navigator.estimate, app.sim.wing.navigator.estimate
+    across = np.array([lead[1] - wing[1], wing[0] - lead[0]]) / np.linalg.norm(wing - lead)
+    return (lead + wing) / 2 + metres * across
+
+
+def test_one_press_rules_a_line_from_each_drone(pair):
+    app, sim = pair, pair.sim
+    pass_time(app, 1)
+    place = ahead(app)
+    aim(app, place)
+    press(app, pygame.K_o)
+    (origin, angle, when), (other, _, also) = app.ruled_lines()
+    assert np.array_equal(origin, sim.navigator.estimate) and np.array_equal(other, sim.wing.navigator.estimate)
+    assert angle == sim.finder.bearing and when == also == sim.time == pytest.approx(1)
+    assert len(app.session.bearings) == 2 and np.allclose(app.session.fixes[0], place)       # where the two cross
+    sim.wing.finder.bearing = sim.finder.bearing        # side by side they never meet
+    press(app, pygame.K_o)
+    assert len(app.ruled_lines()) == 4 and app.session.fixes[1] is None and "No fix" in app._notice
+    for _ in range(5):
+        press(app, pygame.K_o)
+    assert len(app.session.bearings) == 12 and len(app.ruled_lines()) == 14
+    assert app.session.fixes == [None] * 6              # the first ring went with its two lines
+    app.new_mission()
+    assert app.ruled_lines() == [] and app.session.fixes == []
+
+
+def test_the_gamepad_rules_the_pair_too(pair, pad):
+    pair.handle(pygame.event.Event(pygame.CONTROLLERBUTTONDOWN, button=pygame.CONTROLLER_BUTTON_X, instance_id=0))
+    assert len(pair.session.bearings) == 2
+
+
+def test_the_debrief_says_where_a_pair_crossed(pair):
+    app, sim = pair, pair.sim
+    aim(app, ahead(app))
+    app.draw_bearing()
+    app.place_mark(sim.jammer)
+    app.report()
+    off = np.linalg.norm(ahead(app) - sim.jammer)
+    assert f"ruled at the same moment, crossed {off:.0f} m from the jammer" in app.session.debrief[1]
+    assert len(app.session.debrief) == 2                # found, so there is nothing to advise
+    assert "two drones" in app.result_text() and app.record.entries[-1].drones == 2
+
+
+@pytest.mark.parametrize("presses", [1, 2])
+def test_a_miss_with_one_pair_asks_for_a_second(pair, presses):
+    app = pair
+    aim(app, ahead(app))
+    for _ in range(presses):
+        app.draw_bearing()
+    app.place_mark(app.sim.jammer + [70.0, 0.0])
+    app.report()
+    advice = [line for line in app.session.debrief if "second pair from another place" in line]
+    assert len(advice) == (presses == 1) and not any("60°" in line for line in app.session.debrief)
+
+
+def test_a_pair_that_heard_two_jammers_is_two_lines(pair):
+    app, sim = pair, pair.sim
+    app.set_jammers(2)
+    sim.wing.loudest = 1 - sim.loudest                  # each antenna on another jammer
+    aim(app, ahead(app))
+    app.draw_bearing()
+    words = []
+    app.chart.note = lambda target, lines, at: words.extend(lines)
+    app.cursor = on_chart(app, sim.wing.position)
+    app.draw()
+    assert f"Hears a jammer on bearing {symbols.compass(sim.wing.finder.bearing):03d}°" in words
+    for jammer in sim.jammers.copy():
+        app.place_mark(jammer)
+        app.report()
+    assert "passed" in app.session.debrief[1] and "crossing at" in app.session.debrief[1]
+
+
+def test_todays_hunt_is_flown_alone(pair):
+    app = pair
+    app.fly_daily()
+    assert app.is_daily and app.sim.wing is None
+    app.tab = "Setup"
+    click(app, places(app)[("drones", 2)].center)
+    assert app.is_daily and app.sim.wing is None and "flown alone" in app._notice
+    press(app, pygame.K_n)
+    assert app.sim.wing is not None                     # the user's own settings are back
+
+
+def test_two_drones_are_remembered(home):
+    app = App(Simulation(seed=5), size=(1000, 700), remember=True)
+    app.lesson.finish()
+    app.set_drones(2)
+    app._save_preferences()
+    app.close()
+    app = App(Simulation(seed=6), remember=True)
+    assert app.sim.wing is not None and app.sim.config.world.drones == 2
+    app.close()
+
+
+def test_the_command_line_brings_a_wingman_for_this_time_only(home, monkeypatch):
+    home.mkdir()
+    (home / "preferences.json").write_text(json.dumps({"tips_seen": True, "mission": {"drones": 1}}))
+    seen = []
+    monkeypatch.setattr(App, "run", lambda app: (seen.append(app.sim.wing), app._save_preferences(), app.close()))
+    main(["--drones", "2", "--mission", "7"])
+    assert seen != [None]
+    assert json.loads((home / "preferences.json").read_text())["mission"] == {"drones": 1}     # what was chosen before stays
+
+
+def test_a_table_from_before_the_wingman_still_reads(home):
+    home.mkdir()
+    (home / "record.csv").write_text(
+        "when,mission,difficulty,game,pilot,outcome,seconds,metres,score,off_by,file\r\n"
+        "2026-12-22 01:30,1000,Custom,hunt,You,reported,7.0,128.6,13.1,116.5,old.flight\r\n")
+    record = Record(home)
+    assert [entry.drones for entry in record.entries] == [1]
+    sim = Simulation(seed=3)
+    sim.config.world.drones = 2
+    sim.start(3)
+    record.add(Flight.of(sim, [sim.reading()], "You", hunt=True), "Custom")
+    again = Record(home)
+    assert [(entry.mission, entry.drones) for entry in again.entries] == [(1000, 1), (3, 2)]
+    assert (home / "record.csv").read_text().splitlines()[0].endswith(",file,drones")
+
+
+def test_a_flight_of_two_drones_is_watched_compared_and_marked(pair, tmp_path):
+    app = pair
+    number = app.sim.number
+    pass_time(app, 3)
+    path = app.save_flight()
+    app.place_mark(app.sim.jammer)
+    app.report()
+    app.tab, app.panel.record.group = "Record", "Hunts"
+    app.draw()                                          # the list marks the hunt that had a wingman
+    app.sim.config.world.drones = 1
+    app.fly_mission(number, hunt=False)                 # alone on the same map, beside the flight of two
+    app.compare(Flight.load(path))
+    pass_time(app, 1, draw=True)
+    assert app.sim.wing is None and app.chart.rival_wing is not None
+    assert np.linalg.norm(app.chart.rival_wing - app.chart.rival[1]) == pytest.approx(150, abs=20)
+    ending = app.panel.record._ending
+    assert "two drones" in ending(app.rival_flight) and "two" not in ending(app.this_flight())
+    app.open_flight(path)                               # and watched, the wingman flies as it flew
+    readings = app.session.flight.readings
+    app.recorder.cursor, app.recorder.playing = 10.5, False
+    shown = app._shown_reading().wing
+    assert np.allclose(shown.position, (readings[10].wing.position + readings[11].wing.position) / 2)
+    app.draw()
+
+
+def test_a_gif_of_two_drones(tmp_path):
+    from PIL import Image
+    sim = Simulation(seed=5)
+    sim.config.world.drones = 2
+    sim.start(5)
+    readings = [sim.reading()]
+    for _ in range(30):
+        sim.advance(0.1, sim.autopilot_heading())
+        readings.append(sim.reading())
+    path = Flight.of(sim, readings, "Autopilot").save(tmp_path / "two")
+    main([str(path), "--gif", str(tmp_path / "two.gif")])
+    with Image.open(tmp_path / "two.gif") as gif:
+        assert gif.n_frames > 20

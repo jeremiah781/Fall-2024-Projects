@@ -24,6 +24,7 @@ from .units import UNITS, format_distance, nice_step, say_distance
 Spot = namedtuple("Spot", "bend at ends angle")     # a place for lettering, in metres
 LIMIT_TEXT = "GPS unreliable beyond this line"
 SURVEY_RADIUS = 110.0       # m, how far from its track the drone maps the field
+WING_SYMBOL = 26            # px, the wingman's drone; the lead's is 34
 
 
 def paint_sky(shift, cloud: float, fog: float, side: int, mist, clouds):
@@ -68,7 +69,9 @@ class Chart:
         self.blind = False              # a hunt is on: nothing may give the jammer away
         self.track = self.estimates = np.zeros((0, 2))
         self.route, self.bearings, self.mark = [], [], None     # what the pilot has drawn
+        self.fixes = []                 # where two bearing lines ruled at one moment cross, None if they do not
         self.rival = None               # (path, position, name) of a flight to compare with
+        self.rival_wing = None          # where the wingman of that flight is, if it had one
         self.crosshair = False          # the cursor is moved with a gamepad, so it has to be shown
         self.covered: list = []         # rectangles of the window under a card: no lettering goes there
         self._onto = None           # (area, view) while painting something other than the window
@@ -158,12 +161,13 @@ class Chart:
         return known[1]
 
     def note_position(self, reading) -> None:
-        """Mark the ground around the drone as surveyed."""
+        """Mark the ground around the drone, and around its wingman, as surveyed."""
         size = self.sim.config.world.size
         axis = np.linspace(0, size, GRID_NODES)
-        gap = np.hypot(axis[None, :] - reading.position[0], axis[:, None] - reading.position[1])
-        seen = np.clip((SURVEY_RADIUS - gap) / 30, 0, 1).astype(np.float32)
-        np.maximum(self.surveyed, seen, out=self.surveyed)
+        for place in (reading.position, *([reading.wing.position] if reading.wing else ())):
+            gap = np.hypot(axis[None, :] - place[0], axis[:, None] - place[1])
+            seen = np.clip((SURVEY_RADIUS - gap) / 30, 0, 1).astype(np.float32)
+            np.maximum(self.surveyed, seen, out=self.surveyed)
 
     def is_surveyed(self, point) -> bool:
         if not self.veiled:
@@ -196,8 +200,9 @@ class Chart:
         return int(nearest) in self.visible_jammers(reading)
 
     def symbol_places(self, reading) -> list:
-        """Where the drone and the jammers on the map are drawn, in pixels."""
-        points = [reading.position, *(reading.jammers[k] for k in self.visible_jammers(reading))]
+        """Where the drones and the jammers on the map are drawn, in pixels."""
+        points = [reading.position, *(reading.jammers[k] for k in self.visible_jammers(reading)),
+                  *([reading.wing.position] if reading.wing else ())]
         if self.oblique and self._block.picture:
             block = self._block.picture
             return (block.on_ground(points) * self.rect.width / block.pixels.shape[0] + self.rect.topleft).tolist()
@@ -313,13 +318,20 @@ class Chart:
         self._draw_rival(target, place)
         for k in self.visible_jammers(reading):
             symbols.jammer(pen, target, place(reading.jammers[k]), theme.jam, theme.paper, sending=bool(reading.active[k]))
-        ground = place([reading.position])[0]
-        aloft = ground - (0, pen.px(52))
-        pen.disc(target, ground, pen.px(3), theme.nav, theme.paper)
-        dashes(target, theme.nav, [ground.tolist(), aloft.tolist()], 3, 3, 1.6)
-        step = block.turn(size / 2 + reading.velocity[0], size / 2 + reading.velocity[1])
-        heading = math.atan2(step[1], step[0]) if reading.velocity.any() else math.pi / 2
-        symbols.drone(pen, target, aloft, heading, theme.nav, theme.paper)
+
+        def hover(position, velocity, symbol):
+            """A drone above its place on the ground.  Returns where it is drawn."""
+            ground = place([position])[0]
+            aloft = ground - (0, pen.px(52))
+            pen.disc(target, ground, pen.px(3), theme.nav, theme.paper)
+            dashes(target, theme.nav, [ground.tolist(), aloft.tolist()], 3, 3, 1.6)
+            step = block.turn(size / 2 + velocity[0], size / 2 + velocity[1])
+            heading = math.atan2(step[1], step[0]) if velocity.any() else math.pi / 2
+            symbols.drone(pen, target, aloft, heading, theme.nav, theme.paper, symbol)
+            return aloft
+        if reading.wing is not None:
+            hover(reading.wing.position, reading.wing.velocity, WING_SYMBOL)
+        aloft = hover(reading.position, reading.velocity, 34)
         self._draw_rival_name(target, place, aloft)
         self._draw_north(target)
 
@@ -428,6 +440,11 @@ class Chart:
         pen, room, chosen = self.pen, self.rect.inflate(-self.pen.px(40), -self.pen.px(40)), []
         drone = self.to_screen(reading.position)
         busy = [(drone, pen.px(190))]
+        figures = [(drone, pen.px(100))]            # how far the figures on the height lines keep from each drone
+        if reading.wing is not None:
+            wing = self.to_screen(reading.wing.position)
+            busy.append((wing, pen.px(100)))
+            figures.append((wing, pen.px(52)))
         boxes = [self._box(rect).inflate(pen.px(22), pen.px(22)) for rect in reading.obstacles] + self.covered
         masts = []
         for k in self.visible_jammers(reading):
@@ -444,7 +461,8 @@ class Chart:
             at = self.to_screen([x, y])
             clutter.append(at[None])
             if (self.is_surveyed([x, y]) and room.collidepoint(at) and not any(mast.collidepoint(at) for mast in masts)
-                    and math.dist(at, drone) > pen.px(100) and not any(box.collidepoint(at) for box in boxes)):
+                    and all(math.dist(at, place) > reach for place, reach in figures)
+                    and not any(box.collidepoint(at) for box in boxes)):
                 ink = self.theme.paper if level >= 20 and self.theme.name != "High contrast" else self.theme.contour
                 tint = self.theme.land[int(np.clip(level / INTERVAL + SAFE_TINTS, 0, len(self.theme.land) - 1))]
                 chosen.append((f"{level:+d}", (x, y), "tick", ink, tint, angle))
@@ -547,8 +565,10 @@ class Chart:
                     stroke(target, color, a, b, wide)
 
     def _draw_rival(self, target, place) -> None:
-        """Its drone in ink, under the user's own symbols."""
+        """Its drone in ink, and its wingman if it had one, under the user's own symbols."""
         if self.rival is not None:
+            if self.rival_wing is not None:
+                symbols.drone(self.pen, target, place(self.rival_wing), math.pi / 2, self.theme.ink, self.theme.paper, 22)
             symbols.drone(self.pen, target, place(self.rival[1]), math.pi / 2, self.theme.ink, self.theme.paper, 28)
 
     def _draw_rival_name(self, target, place, own) -> None:
@@ -583,7 +603,7 @@ class Chart:
                 ends = window.clipline(*(p.tolist() for p in place(np.array([a, b]))))
                 return [list(end) for end in ends] if ends else []
             return place(np.linspace(a, b, 40)).tolist()
-        for origin, angle in self.bearings:
+        for origin, angle, _ in self.bearings:
             way = np.array([math.cos(angle), math.sin(angle)])
             with np.errstate(divide="ignore"):     # as far as the edge of the field
                 reach = np.where(way > 0, (size - origin) / way, np.where(way < 0, -origin / way, np.inf)).min()
@@ -593,6 +613,9 @@ class Chart:
                     stroke(target, theme.paper, a, b, 3.4 * pen.scale)
                 dashes(target, theme.jam, points, 9 * pen.scale, 5 * pen.scale, 1.5 * pen.scale)
             pen.disc(target, place(np.asarray(origin)), pen.px(3), theme.jam, theme.paper)
+        for where in self.fixes:
+            if where is not None:
+                symbols.fix(pen, target, place(where), theme.nav, theme.paper)
         if self.route:
             stops = np.vstack([reading.estimate, *self.route])
             points = [p for a, b in itertools.pairwise(stops) for p in line(a, b)]
@@ -619,6 +642,8 @@ class Chart:
         symbols.bearing_lobe(target, at, reading.bearing, reading.bearing_spread,
                              pen.px(20), pen.px(62), theme.jam, theme.land[2])
         symbols.rose(pen, target, at, theme.nav, theme.land[2])     # its figures stay readable over the lobe
+        if reading.wing is not None:
+            self._draw_wingman(target, reading.wing)
         for k in self.visible_jammers(reading):
             symbols.jammer(pen, target, self.to_screen(reading.jammers[k]), theme.jam, theme.paper,
                            sending=bool(reading.active[k]))
@@ -627,6 +652,18 @@ class Chart:
             dashes(target, theme.nav, [at.tolist(), believed.tolist()], 3, 4, 1.4)
             symbols.drone(pen, target, believed, heading, theme.nav, theme.paper, 28, hollow=True)
         symbols.drone(pen, target, at, heading, theme.nav, theme.paper)
+
+    def _draw_wingman(self, target, wing) -> None:
+        """The second drone: smaller, with the lobe of its own direction finder and no compass."""
+        theme, pen = self.theme, self.pen
+        at, believed = self.to_screen(wing.position), self.to_screen(wing.estimate)
+        symbols.bearing_lobe(target, at, wing.bearing, wing.bearing_spread, pen.px(13), pen.px(40), theme.jam, theme.land[2],
+                             steps=16)
+        heading = math.atan2(wing.velocity[1], wing.velocity[0]) if wing.velocity.any() else math.pi / 2
+        if np.linalg.norm(at - believed) > pen.px(12):
+            dashes(target, theme.nav, [at.tolist(), believed.tolist()], 3, 4, 1.4)
+            symbols.drone(pen, target, believed, heading, theme.nav, theme.paper, 22, hollow=True)
+        symbols.drone(pen, target, at, heading, theme.nav, theme.paper, WING_SYMBOL)
 
     def _draw_debug(self, target, reading) -> None:
         """The geometry the physics uses: clearances, capture circle, steering rays."""
@@ -637,7 +674,8 @@ class Chart:
             left, top = self.to_screen([x - r, y + h + r])
             pygame.draw.rect(target, color, (left, top, (w + 2 * r) * scale, (h + 2 * r) * scale), 1)
         drone = self.to_screen(reading.position).tolist()
-        pygame.gfxdraw.aacircle(target, *map(round, drone), max(2, round(world.drone_radius * scale)), color)
+        for place in (drone, *([self.to_screen(reading.wing.position).tolist()] if reading.wing else ())):
+            pygame.gfxdraw.aacircle(target, *map(round, place), max(2, round(world.drone_radius * scale)), color)
         for k in self.visible_jammers(reading):
             if reading.active[k]:
                 jammer = self.to_screen(reading.jammers[k]).tolist()
@@ -818,6 +856,11 @@ class Chart:
         grab = self.pen.px(16) / self.pixels_per_metre
         if np.linalg.norm(point - reading.position) < grab:
             lines += ["Drone", f"Off its own estimate by {say_distance(reading.fix_error, self.unit)}"]
+        elif reading.wing is not None and np.linalg.norm(point - reading.wing.position) < grab:
+            off = float(np.linalg.norm(reading.wing.position - reading.wing.estimate))
+            which = "the" if len(reading.jammers) == 1 else "a"      # of several, not always the one the lead hears
+            lines += ["Wingman", f"Hears {which} jammer on bearing {symbols.compass(reading.wing.bearing):03d}°",
+                      f"Off its own estimate by {say_distance(off, self.unit)}"]
         elif near := [k for k in self.visible_jammers(reading) if np.linalg.norm(point - reading.jammers[k]) < grab]:
             lines += ["Jammer", f"{sim.config.radio.jammer_eirp_dbm:.0f} dBm, {sim.config.radio.jammer_kind}"
                       if reading.active[near[0]] else "Dealt with, no longer sending"]

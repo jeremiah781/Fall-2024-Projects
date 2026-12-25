@@ -62,16 +62,30 @@ class Recorder:
         rows = self._table[self._kept[:bisect_right(self._kept, self.index)]]
         return np.vstack([rows[:, 2:4], moment.position]), np.vstack([rows[:, 4:6], moment.estimate])
 
-    def place(self, seconds: float):
-        """``(path, position)`` after so many seconds, for a flight shown beside another."""
+    def _moment(self, seconds: float) -> tuple[int, float]:
+        """The reading made before so many seconds had passed, and how far the moment is on the way to the next: 0 to 1."""
         i = min(max(int(np.searchsorted(self.times, seconds + 1e-6)) - 1, 0), len(self.readings) - 1)
-        position = self._table[i, 2:4].copy()
         if i + 1 < len(self.readings) and math.isfinite(seconds):
             begin, end = self.times[i], self.times[i + 1]
-            part = min(max((seconds - begin) / max(end - begin, 1e-9), 0), 1)
+            return i, min(max((seconds - begin) / max(end - begin, 1e-9), 0), 1)
+        return i, 0.0
+
+    def place(self, seconds: float):
+        """``(path, position)`` after so many seconds, for a flight shown beside another."""
+        i, part = self._moment(seconds)
+        position = self._table[i, 2:4].copy()
+        if part:
             position += (self._table[i + 1, 2:4] - position) * part
         rows = self._table[self._kept[:bisect_right(self._kept, i)]]
         return np.vstack([rows[:, 2:4], position]), position
+
+    def wing_place(self, seconds: float):
+        """Where the wingman of this flight was after so many seconds, None if there was none."""
+        i, part = self._moment(seconds)
+        if self.readings[i].wing is None:
+            return None
+        position = self.readings[i].wing.position
+        return position + (self.readings[i + 1].wing.position - position) * part if part else position
 
     @property
     def index(self) -> int:
@@ -94,9 +108,11 @@ class Recorder:
         if self.cursor is None or i >= len(self.readings) - 1:
             return self.readings[i]
         a, b, part = self.readings[i], self.readings[i + 1], self.cursor - i
+        wing = a.wing and replace(a.wing, position=a.wing.position + (b.wing.position - a.wing.position) * part,
+                                  estimate=a.wing.estimate + (b.wing.estimate - a.wing.estimate) * part)
         return replace(a, position=a.position + (b.position - a.position) * part,
                        estimate=a.estimate + (b.estimate - a.estimate) * part,
-                       obstacles=a.obstacles + (b.obstacles - a.obstacles) * part)
+                       obstacles=a.obstacles + (b.obstacles - a.obstacles) * part, wing=wing)
 
     def toggle_play(self) -> None:
         """Replay from the cursor, or from the start when live."""

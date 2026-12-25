@@ -19,6 +19,7 @@ import pygame
 from ..config import JAMMER_KINDS
 from ..flight import SUFFIX, Flight, FlightError
 from ..geometry import distance_to_rects
+from ..navigation import fix
 from ..simulation import CAPTURED, CLOSE_ENOUGH, FLYING, HALVING, REPORTED, STAND_OFF, Simulation
 from . import crash, preferences
 from .chart import Chart
@@ -104,13 +105,14 @@ class Session:
     autopilot: bool = True
     route: list = field(default_factory=list)       # points to fly to, in metres
     mark: np.ndarray | None = None                  # where the hunter thinks the jammer is
-    bearings: list = field(default_factory=list)    # (from where, angle) of every line drawn
+    bearings: list = field(default_factory=list)    # (from where, angle, when) of every line on the chart
+    fixes: list = field(default_factory=list)       # where each pair of those lines crosses, None if it does not
     by_hand: float = 0.0                            # s flown by keys, clicks or gamepad
     by_autopilot: float = 0.0
     preset: str = "Custom"                          # the difficulty the mission began with
     kept: bool = False                              # its result is in the record
     cut_short: bool = False                         # an environment stopped it before it was over
-    bearing_log: list = field(default_factory=list)     # every line of the hunt, with where the jammer was
+    bearing_log: list = field(default_factory=list)     # every line of the hunt, and last where the jammer was
     debrief: list = field(default_factory=list)     # what a finished hunt has to teach, in sentences
     surveyed: np.ndarray | None = None              # of the chart, while another session is shown
     flight: Flight | None = None                    # the saved flight, if it is one
@@ -343,6 +345,7 @@ class App:
         if self._own_settings is None:
             self._own_settings = preferences.mission_settings(self.sim)
         self.sim.config.world.jammers, self.sim.config.world.jammer_speed = 1, 0.0
+        self.sim.config.world.drones = 1
         self.sim.config.radio.jammer_kind = "sweep"
         self.sim.apply_preset("Custom")
         self.retune()
@@ -361,6 +364,7 @@ class App:
         if self._own_settings is None:
             self._own_settings = preferences.mission_settings(self.sim)
         self.sim.config.world.jammers, self.sim.config.world.jammer_speed = 1, 0.0
+        self.sim.config.world.drones = 1
         self.sim.config.radio.jammer_kind = "sweep"
         self.sim.apply_preset("Easy")
         self.retune()
@@ -371,7 +375,8 @@ class App:
         """The result of the flight on the chart in one line, to pass on."""
         sim, unit = self.sim, self.chart.unit
         day = time.strftime("%d %b %Y", time.strptime(str(sim.number), "%Y%m%d")).lstrip("0") if self.is_daily else ""
-        what = f"hunt of {day}" if day else f"mission {sim.number}{', a hunt' if self.session.hunt else ''}"
+        pair = " with two drones" if sim.wing is not None else ""       # which is easier, so it is said
+        what = f"hunt of {day}" if day else f"mission {sim.number}{', a hunt' if self.session.hunt else ''}{pair}"
         clock = f"{int(sim.time) // 60}:{int(sim.time) % 60:02d}"
         if not self.over:
             how = f"in the air for {clock}"
@@ -417,17 +422,29 @@ class App:
         losses = [f"{name} {points:.0f}" for name, points in (("the mark", mark), ("the clock", clock), ("coming close", close),
                                                               (not_found, missing)) if points >= 0.5]
         lines = [f"Points lost: {', '.join(losses)}." if losses else "No points lost: a perfect hunt."]
-        misses = [say_distance(miss_distance(origin, angle, place), unit) for origin, angle, place in log]
+        misses = [say_distance(miss_distance(origin, angle, place), unit) for origin, angle, _, place in log]
         if not log:
             lines.append("No bearing lines were drawn. O rules one along the lobe.")
         elif len(log) == 1:
             lines.append(f"The one bearing line passed {misses[0]} from the jammer. A second gives a crossing.")
         else:
             crossing = abs((log[-1][1] - log[-2][1] + math.pi / 2) % math.pi - math.pi / 2)
-            lines.append(f"The last two bearing lines passed {misses[-2]} and {misses[-1]} from the jammer, "
-                         f"crossing at {math.degrees(crossing):.0f}°.")
-            if math.degrees(crossing) < 40 and sim.guess_error > CLOSE_ENOUGH:
-                lines.append("Lines that cross at a wide angle pin a jammer down better: aim for 60° or more.")
+            (origin, angle, when, place), (other_origin, other_angle, other_when, other_place) = log[-2:]
+            # Two drones rule a pair at one moment: if both heard the same jammer, the crossing is a fix.
+            pair = when == other_when and np.array_equal(place, other_place)
+            where = fix(origin, angle, other_origin, other_angle, sim.config.world.size) if pair else None
+            missed = sim.guess_error > CLOSE_ENOUGH
+            if where is not None:
+                off = say_distance(float(np.linalg.norm(where - place)), unit)
+                lines.append(f"The last two bearing lines, ruled at the same moment, crossed {off} from the jammer.")
+                if len(log) == 2 and missed:        # side by side, the two drones never cross at a wide angle
+                    lines.append("A second pair from another place crosses the first at a wide angle "
+                                 "and pins the jammer down.")
+            else:
+                lines.append(f"The last two bearing lines passed {misses[-2]} and {misses[-1]} from the jammer, "
+                             f"crossing at {math.degrees(crossing):.0f}°.")
+                if math.degrees(crossing) < 40 and missed:
+                    lines.append("Lines that cross at a wide angle pin a jammer down better: aim for 60° or more.")
         return lines
 
     def set_jammers(self, count: int) -> None:
@@ -437,14 +454,24 @@ class App:
         self.new_mission(self.sim.number)
         self.say("One jammer to find." if count == 1 else f"{count} jammers to find, one after the other.", 5)
 
+    def set_drones(self, count: int) -> None:
+        """One drone or two, from the start of this same mission."""
+        if count > 1 and self.is_daily:
+            self.say("Today's hunt is flown alone, so that it is the same for everyone.", 6)
+            return
+        self.close_flight()
+        self.sim.config.world.drones = count
+        self.new_mission(self.sim.number)
+        self.say("A wingman flies beside you. O rules a bearing line from each drone." if count > 1 else "You fly alone.", 6)
+
     def _begin_mission(self) -> None:
         session = self.session
         self._mission = self.sim.field      # a new one is made for every mission
         session.kept, session.mark, session.route, session.bearings = False, None, [], []
-        session.bearing_log, session.debrief = [], []
+        session.fixes, session.bearing_log, session.debrief = [], [], []
         session.by_hand = session.by_autopilot = 0.0
         session.preset = self.sim.preset
-        self._owed, self._step, self._course = 0.0, 0, None
+        self._owed, self._step, self._course, self._before = 0.0, 0, None, None
         self.recorder.clear()
         self._show(session)
         if self.sounds:
@@ -507,13 +534,31 @@ class App:
             self.session.mark = np.clip(np.asarray(point, dtype=float), 0, self.sim.config.world.size)
 
     def draw_bearing(self) -> None:
-        """Rule a line from where the drone thinks it is towards what the antenna hears."""
-        if self.flying:
-            sim = self.sim
-            self.session.bearings.append((sim.navigator.estimate.copy(), sim.finder.bearing))
-            self.session.bearings = self.session.bearings[-12:]
-            # For the debrief: the line as drawn, and where the jammer it pointed at really was.
-            self.session.bearing_log.append((sim.navigator.estimate.copy(), sim.finder.bearing, sim.jammers[sim.loudest].copy()))
+        """Rule a line from where each drone thinks it is towards what its antenna hears.
+
+        Two drones rule two lines at the same moment, and where those cross is a fix.
+        """
+        if not self.flying:
+            return
+        sim, session = self.sim, self.session
+        drones = [sim] if sim.wing is None else [sim, sim.wing]     # the lead's instruments are the simulation's own
+        lines = [(drone.navigator.estimate.copy(), drone.finder.bearing, sim.time) for drone in drones]
+        session.bearings = [*session.bearings, *lines][-12:]
+        # For the debrief: each line as drawn, and where the jammer it pointed at really was.
+        session.bearing_log += [(*line, sim.jammers[drone.loudest].copy()) for line, drone in zip(lines, drones)]
+        if len(lines) == 2:
+            where = fix(*lines[0][:2], *lines[1][:2], sim.config.world.size)
+            session.fixes = [*session.fixes, where][-6:]        # as many pairs as the chart keeps lines
+            if where is None:
+                self.say("No fix this time: the two lines do not cross at a clear angle on the chart.", 5)
+
+    def ruled_lines(self) -> list:
+        """Every bearing line ruled in the user's own flight, oldest first, as ``(origin, angle, time)``.
+
+        The time is that of the mission, in seconds.  Two drones rule two lines at one
+        moment: the lead's, then the wingman's.
+        """
+        return [(origin, angle, when) for origin, angle, when, _ in self._home.bearing_log]
 
     def report(self) -> None:
         """End the hunt with the mark as the answer."""
@@ -531,7 +576,7 @@ class App:
         left, find = int(self.sim.active.sum()), self.sim.finds[-1]
         if self.sim.status != FLYING or not left:
             return
-        self.session.mark, self.session.bearings = None, []
+        self.session.mark, self.session.bearings, self.session.fixes = None, [], []
         how = "Found one." if find.point is None else f"Reported, {say_distance(find.error, self.chart.unit)} off."
         self.say(f"{how} {left} more to find." if left > 1 else f"{how} One more to find.", 6)
 
@@ -1060,7 +1105,7 @@ class App:
         while self._owed >= TICK and sim.status == FLYING:
             self._owed -= TICK
             heading, throttle = self._course_now(steer)
-            self._before = (sim.position.copy(), sim.navigator.estimate.copy(), sim.obstacles.copy(), sim.jammers.copy())
+            self._before = [state.copy() for state in self._moving()]
             event = sim.advance(TICK, heading, throttle)
             if self.autopilot:
                 session.by_autopilot += TICK
@@ -1109,6 +1154,12 @@ class App:
             self._frame_key, self._frame = reading.index, self.sim.telemetry(reading)
         return self._frame
 
+    def _moving(self) -> tuple:
+        """Where everything that moves is: the drone, its estimate, obstacles and jammers, then the same two of a wingman."""
+        sim, wing = self.sim, self.sim.wing
+        return (sim.position, sim.navigator.estimate, sim.obstacles, sim.jammers,
+                *((wing.position, wing.navigator.estimate) if wing else ()))
+
     def _shown_reading(self):
         """What the chart shows: this very moment, or a point of the recording."""
         recorder = self.recorder
@@ -1119,8 +1170,7 @@ class App:
             return replace(last, active=np.ones_like(last.active))
         if self.external or self.watching:
             return last
-        sim = self.sim
-        now = (sim.position, sim.navigator.estimate, sim.obstacles, sim.jammers)
+        sim, now = self.sim, self._moving()
         if self._before is not None and sim.status == FLYING and len(self._before[2]) == len(sim.obstacles):
             # Physics runs at 60 steps a second whatever the screen does: show the moment
             # between the last two steps that the clock has reached.
@@ -1128,9 +1178,11 @@ class App:
             now = [then + (new - then) * part for then, new in zip(self._before, now)]
         else:
             now = [state.copy() for state in now]
+        wing = sim.wing and replace(last.wing, position=now[4], estimate=now[5], velocity=sim.wing.velocity.copy(),
+                                    bearing=sim.wing.finder.bearing)
         return replace(last, position=now[0], estimate=now[1], velocity=sim.velocity.copy(), obstacles=now[2],
                        jammers=now[3], active=sim.active.copy(), bearing=sim.finder.bearing,
-                       obstacle_velocity=sim.obstacle_velocity.copy())
+                       obstacle_velocity=sim.obstacle_velocity.copy(), wing=wing)
 
     def draw(self) -> None:
         self._lay_out()
@@ -1145,11 +1197,12 @@ class App:
         chart.track, chart.estimates = recorder.track(moment)
         chart.turning = self._drag == "chart" and chart.oblique
         chart.blind = session.hunt and not self.over
-        chart.route, chart.mark, chart.bearings = session.route, session.mark, session.bearings
-        chart.rival = None
+        chart.route, chart.mark, chart.bearings, chart.fixes = session.route, session.mark, session.bearings, session.fixes
+        chart.rival = chart.rival_wing = None
         if self.rival and not chart.blind:      # in a hunt it would lead the way to the jammer
             seconds = moment.time if recorder.cursor is not None or not self.over else math.inf
             chart.rival = (*self.rival.place(seconds), self.rival_name())
+            chart.rival_wing = self.rival.wing_place(seconds)
         chart.crosshair = self._by_pad
         chart.covered = [self.lesson.card] if self.lesson.shown(self) else []
         on_card = self.lesson.covers(self, self.cursor) or self.kept.covers(self, self.cursor)

@@ -23,6 +23,21 @@ CLOSE_ENOUGH = 40.0             # m, a report this good counts as found
 HALVING = 80.0                  # m of error that cost half the points of a hunt
 STAND_OFF = 200.0               # m: a hunter who never came closer keeps all the points
 MISSIONS = 1_000_000            # missions the window hands out have at most six digits
+WING_SPAN = 150.0               # m between the two drones when there are two
+WING_PACE = 1.15                # the wingman may fly this much faster than the lead, to catch up
+WING_SLACK = 8.0                # m off its station that the wingman lets be, or it would never hold still
+
+
+@dataclass(frozen=True)
+class WingReading:
+    """What the instruments of the wingman show at one instant."""
+
+    position: np.ndarray
+    estimate: np.ndarray
+    velocity: np.ndarray
+    jammer_dbm: float
+    bearing: float
+    bearing_spread: float
 
 
 @dataclass
@@ -50,6 +65,7 @@ class Reading:
     jammers: np.ndarray             # where each one is
     active: np.ndarray              # which of them are still sending
     event: str = ""
+    wing: WingReading | None = None     # the second drone, if there is one
 
     def jam_to_signal(self, gps_rx_dbm: float) -> float:
         return self.jammer_dbm - gps_rx_dbm
@@ -68,6 +84,31 @@ class Find:
     error: float                    # m between the report and the jammer, 0 when flown to
     point: np.ndarray | None = None     # what was reported
     closest: float = 0.0            # m, the nearest the drone had come to it by then
+
+
+class Wingman:
+    """The second drone.  It flies itself, beside the lead, and takes bearings of its own.
+
+    What it has in common with the lead has the names the simulation gives the lead's,
+    so that one ``_fly`` and one ``_sense`` serve both.  Its numbers are its own:
+    nothing here draws from the generator of the mission.
+    """
+
+    def __init__(self, position, rng: np.random.Generator, axis: float):
+        self.position = np.array(position, dtype=float)
+        self.velocity, self.command = np.zeros(2), np.zeros(2)
+        self.rng = rng
+        self.navigator, self.finder, self.pilot = Navigator(self.position, rng), DirectionFinder(rng), Autopilot()
+        self.axis = axis                    # rad, the lead's bearing as the formation follows it
+        self.side = 1.0                     # 1 flies on the left of that bearing, -1 on the right
+        self.steered = 0.0                  # s, when it last chose its course
+        self.cramped = 0.0                  # s for which the other side has had clearly more room
+        self.jammer_dbm, self.cn0, self.loudest = SILENCE_DBM, 0.0, 0
+        self._fading = np.array([1.0, 0.0])
+
+    def reading(self) -> WingReading:
+        return WingReading(self.position.copy(), self.navigator.estimate.copy(), self.velocity.copy(),
+                           self.jammer_dbm, self.finder.bearing, self.finder.spread)
 
 
 class Simulation:
@@ -121,6 +162,7 @@ class Simulation:
         self._reading_index = 0
         self.last_reading: Reading | None = None
         self._sense(0.0, np.zeros(2))
+        self.wing = self._launch_wingman() if world.drones > 1 else None
 
     def _place_obstacles(self):
         world, rng = self.config.world, self.rng
@@ -325,18 +367,8 @@ class Simulation:
         command = np.zeros(2)
         if heading is not None:
             command = throttle * self.ground_speed * np.array([math.cos(heading), math.sin(heading)])
-        blend = 1.0 if world.response_time <= 0 else 1 - math.exp(-dt / world.response_time)
-        self.velocity += (command - self.velocity) * blend
-
-        # With GPS the flight controller cancels most of the wind; without it, it cannot
-        # tell that the ground is sliding past.
-        held = 0.05 if self.navigator.status != "lost" else 0.35
-        drift = held * self.weather.wind
-        shake = 0.6 * self.weather.now["turbulence_intensity"] * math.sqrt(0.1 / dt)
-        drift = drift + self.rng.normal(0, shake, 2)        # the same wander at any step length
-
         before = self.position.copy()
-        hit = self._slide_to(before + (self.velocity + drift) * dt)
+        hit = self._fly(self, command, dt)
         moved = float(np.linalg.norm(self.position - before))
         self.distance_flown += moved
         # Scraping along a wall in gusty air is one collision, not one per gust.
@@ -351,6 +383,8 @@ class Simulation:
             used = world.energy_per_metre * (0.5 if self.precision else 1.0) * moved / len(self.jammers)
             self.energy = max(self.energy - used, 0.0)
         self._sense(dt, self.velocity)
+        if self.wing is not None:
+            self._move_wingman(dt)
 
         for k in np.flatnonzero(self.active):
             near = self._closest_approach(before, self.jammers[k])
@@ -367,31 +401,47 @@ class Simulation:
             self.event = self.status
         return self.event
 
-    def _slide_to(self, target) -> bool:
-        """Go to ``target``, sliding along anything in the way.  True if something was."""
-        world, start = self.config.world, self.position
+    def _fly(self, drone, command, dt: float) -> bool:
+        """One step of a drone that is told to fly at ``command``: the lead, or the wingman.
+
+        True if something was in the way.
+        """
+        world = self.config.world
+        blend = 1.0 if world.response_time <= 0 else 1 - math.exp(-dt / world.response_time)
+        drone.velocity += (command - drone.velocity) * blend
+
+        # With GPS the flight controller cancels most of the wind; without it, it cannot
+        # tell that the ground is sliding past.
+        held = 0.05 if drone.navigator.status != "lost" else 0.35
+        drift = held * self.weather.wind
+        shake = 0.6 * self.weather.now["turbulence_intensity"] * math.sqrt(0.1 / dt)
+        drift = drift + drone.rng.normal(0, shake, 2)       # the same wander at any step length
+        drone.position, hit = self._slide_to(drone.position, drone.position + (drone.velocity + drift) * dt, drone.velocity)
+        return hit
+
+    def _slide_to(self, start, target, velocity) -> tuple[np.ndarray, bool]:
+        """Where a drone gets to that sets out for ``target``, sliding along anything in the way.
+
+        Returns the place and whether something was in the way.  ``velocity`` loses the
+        speed that points into a wall, but none that leads away from it.
+        """
+        world = self.config.world
         r = world.drone_radius
         inside = np.clip(target, r, world.size - r)
         hit = bool(np.any(np.abs(inside - target) > 1e-9))
-        self._stop((target - inside) * self.velocity > 0)
+        velocity[(target - inside) * velocity > 0] = 0.0
         if not path_blocked(start, inside, self.obstacles, r):
-            self.position = inside
-            return hit
+            return inside, hit
         for axis in np.argsort(-np.abs(inside - start)):        # longer component first
             step = start.copy()
             step[axis] = inside[axis]
             if not path_blocked(start, step, self.obstacles, r):
-                self.position = step
-                blocked = (inside - start) * self.velocity > 0
+                blocked = (inside - start) * velocity > 0
                 blocked[axis] = False
-                self._stop(blocked)
-                return True
-        self._stop((inside - start) * self.velocity > 0)
-        return True
-
-    def _stop(self, axes) -> None:
-        """Lose the speed that points into a wall, but none that leads away from it."""
-        self.velocity[axes] = 0.0
+                velocity[blocked] = 0.0
+                return step, True
+        velocity[(inside - start) * velocity > 0] = 0.0
+        return start, True
 
     def _closest_approach(self, before, jammer) -> float:
         """Smallest distance to a jammer along the step just flown."""
@@ -399,6 +449,75 @@ class Simulation:
         length2 = float(step @ step)
         along = 0.0 if length2 == 0 else np.clip((jammer - before) @ step / length2, 0, 1)
         return float(np.linalg.norm(before + along * step - jammer))
+
+    # -- the wingman ---------------------------------------------------------------
+    @property
+    def wing_span(self) -> float:
+        """Metres between the two drones: 150, or less on a small field."""
+        return min(WING_SPAN, self.config.world.size / 4)
+
+    def _abeam(self, side: float, span: float) -> np.ndarray:
+        """The place ``span`` metres to one side of where the lead believes it is, across the formation's axis."""
+        across = self.wing.axis + side * math.pi / 2
+        return self.navigator.estimate + span * np.array([math.cos(across), math.sin(across)])
+
+    def _room(self, spot) -> float:
+        """Metres of free space around a spot, 50 at most, and less than none outside the field."""
+        edge = min(spot.min(), self.config.world.size - spot.max())
+        walls = distance_to_rects(spot, self.obstacles).min() if len(self.obstacles) else math.inf
+        return float(min(edge, walls, 50.0))
+
+    def _launch_wingman(self) -> Wingman:
+        """It starts beside the lead on the side with more room: at its station if that is free, else closer in."""
+        wing = self.wing = Wingman(self.position, np.random.default_rng((self.frame_seed, 2)), self.finder.bearing)
+        free = 2 * self.config.world.drone_radius
+        for part in (1.0, 0.8, 0.6, 0.4, 0.2):      # obstacles keep 40 m from the start, so the last is free
+            room, wing.side = max((self._room(self._abeam(side, part * self.wing_span)), side) for side in (-1.0, 1.0))
+            if room > free:
+                break
+        wing.position = self._abeam(wing.side, part * self.wing_span)
+        wing.navigator.estimate = wing.position.copy()
+        self._sense(0.0, np.zeros(2), wing)
+        return wing
+
+    def _move_wingman(self, dt: float) -> None:
+        """One step of the wingman, by the rules of the lead; it counts no collisions and uses no battery."""
+        wing = self.wing
+        if self.time - wing.steered >= 0.1 - 1e-9:      # ten decisions a second, as for the lead in the window
+            wing.command = self._steer_wingman(self.time - wing.steered)
+            wing.steered = self.time
+        self._fly(wing, wing.command, dt)
+        self._sense(dt, wing.velocity, wing)
+
+    def _steer_wingman(self, elapsed: float) -> np.ndarray:
+        """The velocity that takes the wingman to its station and keeps it there.
+
+        The station is abeam of the lead, across the bearing the lead measures: two
+        bearings taken that far apart at right angles to the line of sight cross at the
+        widest angle.  Like the lead, the wingman goes by where it believes it is.
+        """
+        world, wing = self.config.world, self.wing
+        # The measured bearing flutters: the formation turns after it slowly, and only by what
+        # it has moved beyond its own spread.
+        turn = (self.finder.bearing - wing.axis + math.pi) % (2 * math.pi) - math.pi
+        turn = math.copysign(max(abs(turn) - self.finder.spread, 0.0), turn)
+        wing.axis += turn * (1 - math.exp(-elapsed / 4.0))
+        station, other = self._abeam(wing.side, self.wing_span), self._abeam(-wing.side, self.wing_span)
+        # It changes sides for clearly more room that lasts, not for an obstacle soon passed, or it would flap.
+        wing.cramped = wing.cramped + elapsed if self._room(other) > self._room(station) + 20 else 0.0
+        if wing.cramped > 3.0:
+            wing.side, station, wing.cramped = -wing.side, other, 0.0
+        # Keep up with the lead, and close the gap in a second or two.  A few metres off are
+        # left alone, or it would never hold still.
+        gap = station - wing.navigator.estimate
+        off = float(np.linalg.norm(gap))
+        want = self.velocity + gap * max(1 - WING_SLACK / max(off, 1e-9), 0.0) / 1.5
+        speed = min(float(np.linalg.norm(want)), WING_PACE * self.ground_speed)
+        heading = math.atan2(want[1], want[0])
+        if speed > 0.2 * self.ground_speed:     # small corrections go straight; a real leg is steered round obstacles
+            heading = wing.pilot.heading(wing.position, heading, float(np.clip(3.0 * speed, 25, 90)), self.obstacles,
+                                         1.6 * world.drone_radius, world.size, self.time, speed)
+        return speed * np.array([math.cos(heading), math.sin(heading)])
 
     def _move_jammers(self, dt: float) -> None:
         """Each wanders about like a car without a destination and turns back before a wall."""
@@ -418,6 +537,15 @@ class Simulation:
         size, radius = self.config.world.size, self.config.world.drone_radius
         margin, boxes = 1.2 * radius, self.obstacles.tolist()
         jammers = self.jammers.tolist()
+        drones = [self.position] if self.wing is None else [self.position, self.wing.position]
+
+        def crowds(rect, was) -> bool:
+            """Closer to a drone than it may come, by the test the drone uses for its path."""
+            for place in drones:
+                near = gap_to(place, rect)
+                if near <= 1.5 * margin and near <= gap_to(place, was) and path_blocked(place, place, [rect], margin):
+                    return True
+            return False
         for i in np.flatnonzero(self.obstacle_velocity.any(axis=1)).tolist():
             for axis in (0, 1):
                 step = float(self.obstacle_velocity[i, axis]) * dt
@@ -425,11 +553,7 @@ class Simulation:
                     continue
                 rect = list(boxes[i])
                 rect[axis] += step
-                # Closer to the drone than it may come, by the test the drone uses for its path.
-                near = gap_to(self.position, rect)
-                crowds = (near <= 1.5 * margin and near <= gap_to(self.position, boxes[i])
-                          and path_blocked(self.position, self.position, [rect], margin))
-                blocked = (crowds or rect[axis] < 0 or rect[axis] + rect[axis + 2] > size
+                blocked = (crowds(rect, boxes[i]) or rect[axis] < 0 or rect[axis] + rect[axis + 2] > size
                            or rects_overlap(rect, boxes[:i] + boxes[i + 1:], gap=4 * radius)
                            or any(gap_to(spot, rect) < 25 for spot in jammers))
                 if blocked:
@@ -441,26 +565,27 @@ class Simulation:
             self.obstacles[:] = boxes
 
     # -- sensing --------------------------------------------------------------
-    def _sense(self, dt: float, velocity) -> None:
-        radio = self.config.radio
+    def _sense(self, dt: float, velocity, drone=None) -> None:
+        """What a drone's radio makes of the field at its own place: the lead's, or the wingman's if given."""
+        drone, radio = drone or self, self.config.radio
         self.weather_db = weather_loss_db(self.weather.now)
-        heard = self.field.at(self.position, self.obstacles, self.weather_db) or [(0, SILENCE_DBM, 0.0)]
+        heard = self.field.at(drone.position, self.obstacles, self.weather_db) or [(0, SILENCE_DBM, 0.0)]
         loudest, level, wall = max(heard, key=lambda jammer: jammer[1])     # the one the antenna turns to
         # Small-scale fading: steady with a clear view, restless behind a wall.
         keep = math.exp(-dt / 0.35)
-        self._fading = keep * self._fading + math.sqrt(1 - keep ** 2) * self.rng.normal(0, 1, 2)
+        drone._fading = keep * drone._fading + math.sqrt(1 - keep ** 2) * drone.rng.normal(0, 1, 2)
         direct = 10 ** ((12 if wall < 3 else 2) / 20)
-        envelope = math.hypot(direct + self._fading[0], self._fading[1]) / math.sqrt(direct ** 2 + 2)
+        envelope = math.hypot(direct + drone._fading[0], drone._fading[1]) / math.sqrt(direct ** 2 + 2)
         mean = level if len(heard) == 1 else float(add_dbm([jammer[1] for jammer in heard]))
-        self.jammer_dbm = mean + 20 * math.log10(max(envelope, 0.05))
-        self.navigator.update(self.position, velocity, float(effective_cn0(self.jammer_dbm, radio)),
-                              self.weather.now["fog_density"], radio, dt)
-        self.cn0 = self.navigator.cn0
-        self.loudest = int(loudest)         # the jammer the direction finder points at
-        gap = self.jammers[loudest] - self.position
+        drone.jammer_dbm = mean + 20 * math.log10(max(envelope, 0.05))
+        drone.navigator.update(drone.position, velocity, float(effective_cn0(drone.jammer_dbm, radio)),
+                               self.weather.now["fog_density"], radio, dt)
+        drone.cn0 = drone.navigator.cn0
+        drone.loudest = int(loudest)        # the jammer the direction finder points at
+        gap = self.jammers[loudest] - drone.position
         self.distance = self._nearest()[1]
-        self.finder.update(math.atan2(gap[1], gap[0]), self.jammer_dbm, wall,
-                           radio.noise_dbm_hz + 54, dt)
+        drone.finder.update(math.atan2(gap[1], gap[0]), drone.jammer_dbm, wall,
+                            radio.noise_dbm_hz + 54, dt)
 
     def score(self) -> float:
         """The reward an agent would have collected for this flight so far."""
@@ -485,7 +610,8 @@ class Simulation:
             bearing_spread=self.finder.spread, energy=self.energy, wind=self.weather.wind.copy(),
             weather=dict(self.weather.now), weather_state=self.weather.state,
             hour=self.weather.hour, obstacle_velocity=self.obstacle_velocity.copy(),
-            jammers=self.jammers.copy(), active=self.active.copy(), event=self.event)
+            jammers=self.jammers.copy(), active=self.active.copy(), event=self.event,
+            wing=None if self.wing is None else self.wing.reading())
         return self.last_reading
 
     def telemetry(self, reading: Reading) -> TelemetryFrame:

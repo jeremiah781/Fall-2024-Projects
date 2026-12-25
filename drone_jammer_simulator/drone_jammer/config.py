@@ -30,6 +30,7 @@ class WorldConfig:
     dynamic_obstacle_ratio: float = 0.3
     jammers: int = 1                    # how many there are to find
     jammer_speed: float = 0.0           # m/s, 0 for jammers that stay where they are
+    drones: int = 1                     # 2 adds a wingman that takes bearings of its own
 
     @property
     def speed(self) -> float:

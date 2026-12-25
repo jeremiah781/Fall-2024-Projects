@@ -6,7 +6,7 @@ import time
 from dataclasses import astuple, dataclass, fields
 from pathlib import Path
 
-from ..flight import SUFFIX, Flight
+from ..flight import SUFFIX, Flight, replace_file
 from ..simulation import CLOSE_ENOUGH
 
 KEEP = 60           # recorded flights; the table itself is never shortened
@@ -25,6 +25,7 @@ class Entry:
     score: float
     off_by: float       # metres between the report and the jammer, -1 without a report
     file: str           # in the flights folder, may have been cleared away since
+    drones: int = 1     # 2 if a wingman flew along, which makes a hunt easier
 
     @property
     def found(self) -> bool:
@@ -39,8 +40,9 @@ class Record:
         try:
             with open(self.table, newline="", encoding="utf-8") as file:
                 for row in csv.DictReader(file):
-                    try:
-                        self.entries.append(Entry(*(_convert(f.type, row[f.name]) for f in fields(Entry))))
+                    try:        # a line from before a column was added keeps what that column is by default
+                        self.entries.append(Entry(**{f.name: _convert(f.type, row[f.name]) for f in fields(Entry)
+                                                     if row.get(f.name) is not None}))
                     except (KeyError, TypeError, ValueError):
                         continue        # a line someone edited by hand
         except OSError:
@@ -54,10 +56,12 @@ class Record:
         entry = Entry(time.strftime("%Y-%m-%d %H:%M"), sim.number or 0, difficulty, "hunt" if flight.hunt else "flight",
                       flight.pilot, flight.outcome, round(sim.time, 1), round(sim.distance_flown, 1),
                       round(flight.score, 1), round(max(reported), 1) if reported and not sim.active.any() else -1.0,
-                      name)
+                      name, sim.config.world.drones)
         self.entries.append(entry)
         flight.save(self.folder / name)
         fresh = not self.table.exists() or self.table.stat().st_size == 0
+        if not fresh:
+            self._bring_heading_up_to_date()
         with open(self.table, "a", newline="", encoding="utf-8") as file:
             writer = csv.writer(file)
             if fresh:
@@ -66,6 +70,17 @@ class Record:
         for old in sorted(self.folder.glob("*" + SUFFIX))[:-KEEP]:
             old.unlink(missing_ok=True)
         return entry
+
+    def _bring_heading_up_to_date(self) -> None:
+        """A table begun by an older version gets today's heading; its lines stay as they are."""
+        heading = ",".join(f.name for f in fields(Entry))
+        with open(self.table, newline="", encoding="utf-8") as file:
+            first = file.readline()
+            if first.strip() == heading or not heading.startswith(first.strip()):
+                return
+            rest = file.read()
+        ending = first[len(first.rstrip("\r\n")):] or "\r\n"
+        replace_file(self.table, lambda file: file.write((heading + ending + rest).encode("utf-8")))
 
     def select(self, group: str) -> list[Entry]:
         """'Hunts', 'By hand' or 'Autopilot', oldest first."""

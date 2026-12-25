@@ -1,5 +1,6 @@
 import json
 from collections import defaultdict
+from dataclasses import replace
 
 import numpy as np
 import pygame
@@ -71,6 +72,66 @@ def test_every_view_draws_at_every_size(theme, size):
         setattr(app.chart, flag, True)
         app.draw()
     app.close()
+
+
+@pytest.mark.parametrize("theme", THEMES)
+@pytest.mark.parametrize("compact", [False, True])
+def test_every_view_draws_with_two_drones(theme, compact):
+    sim = Simulation(seed=5)
+    sim.config.world.drones = 2
+    app = App(sim, theme=theme, offscreen=True, size=(1366, 768), compact=compact, hunt=True)
+    app.new_mission(5)
+    for seconds in (2, 3):                              # two pairs of bearing lines, the drones in between on their way
+        pass_time(app, seconds)
+        app.draw_bearing()
+        app.fly_to(app.sim.position + [120.0, 60.0])
+    assert len(app.session.bearings) == 4 and len(app.session.fixes) == 2
+    for tab in TABS[:1] if compact else TABS:
+        app.tab = tab
+        app.draw()
+    app.cursor = tuple(int(v) for v in app.chart.to_screen(app.sim.wing.position))     # what is under the cursor
+    words = []
+    app.chart.note = lambda target, lines, at: words.extend(lines)
+    app.draw()
+    assert "Wingman" in words and any(line.startswith("Hears the jammer on bearing") for line in words)
+    for flag in ("survey", "debug", "oblique"):
+        setattr(app.chart, flag, True)
+        app.draw()
+    app.chart.oblique = False
+    app.recorder.toggle_play()                          # looking back shows the wingman where it was
+    app.update(0.25)
+    shown, first = app._shown_reading(), app.recorder.readings[0]
+    assert np.linalg.norm(shown.wing.position - first.wing.position) < 80 and shown.wing is not app.recorder.reading.wing
+    app.draw()
+    app.close()
+
+
+def test_figures_on_the_height_lines_keep_clear_of_the_wingman():
+    sim = Simulation(seed=4)                            # here a figure would stand right under it
+    sim.config.world.drones = 2
+    app = App(sim, offscreen=True, size=(1000, 700))
+    app.new_mission(4)
+    pass_time(app, 2, draw=True)
+    chart, reading = app.chart, app._shown_reading()
+    wing, figures = chart.to_screen(reading.wing.position), [label for label in chart._labels if label[2] == "tick"]
+    assert figures and all(np.linalg.norm(chart.to_screen(place) - wing) > app.pen.px(52) for _, place, *_ in figures)
+    alone = [label for label in chart._choose_lettering(replace(reading, wing=None)) if label[2] == "tick"]
+    assert len(alone) > len(figures)
+    app.close()
+
+
+def test_the_drones_row_brings_the_wingman_and_sends_it_home(app):
+    app.tab = "Setup"
+    spots = places(app)
+    rate, carrier = spots["Telemetry rate"], spots["Telemetry carrier"]
+    assert rate.centery == carrier.centery and rate.right < carrier.left       # one row for the two of them
+    assert spots[("drones", 2)].right <= spots["moving"].left                   # the right half of the row is free
+    click(app, spots[("drones", 2)].center)
+    assert app.sim.wing is not None and (app.sim.number, app.sim.time) == (5, 0) and "wingman" in app._notice
+    pass_time(app, 1, draw=True)
+    assert app._shown_reading().wing is not None and len(app.chart.symbol_places(app.recorder.reading)) == 3
+    click(app, places(app)[("drones", 1)].center)
+    assert app.sim.wing is None and app._shown_reading().wing is None
 
 
 def test_the_same_picture_twice(app):
@@ -166,7 +227,7 @@ def test_every_setting_can_be_reached(app):
 
     def low_end(name):
         rect = places(app)[name]
-        click(app, (rect.x + 8, rect.centery))
+        click(app, (rect.x + 4, rect.centery))
     low_end("Jammer power")
     low_end("Telemetry rate")
     low_end("Telemetry carrier")
@@ -505,5 +566,6 @@ def test_replayed_weather_is_shown_as_it_was(app):
 def test_command_line():
     options = parse(["--seed", "3", "--preset", "easy", "--theme", "night", "--compact"])
     assert (options.mission, options.preset, options.theme, options.compact) == (3, "easy", "night", True)
+    assert parse(["--drones", "2"]).drones == 2 and parse([]).drones is None
     with pytest.raises(SystemExit):
         parse(["--seed", "-1"])

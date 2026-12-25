@@ -219,6 +219,7 @@ def test_no_damage_gets_past_the_loader(tmp_path):
     lambda about: about["config"]["world"].update(size=float("inf")),
     lambda about: about["config"]["world"].update(max_obstacles=10 ** 9),
     lambda about: about["config"]["world"].update(jammers=2.5),
+    lambda about: about["config"]["world"].update(drones=3),
     lambda about: about["config"]["radio"].update(symbol_rate=1e-6),
     lambda about: about["config"]["radio"].update(bits_per_coordinate=10 ** 9),
     lambda about: about["config"]["radio"].update(gps_freq=0),
@@ -233,6 +234,42 @@ def test_absurd_settings_are_refused(tmp_path, change):
     good = flown(seconds=1).save(tmp_path / "good")
     with pytest.raises(FlightError):
         Flight.load(damaged(good, tmp_path / "bad.flight", lambda parts, about: change(about)))
+
+
+def test_a_flight_of_two_drones_comes_back_as_it_was(tmp_path):
+    config = Config()
+    config.world.drones = 2
+    sim = Simulation(config, seed=7)
+    readings = [sim.reading()]
+    for _ in range(40):
+        sim.advance(0.1, sim.autopilot_heading())
+        readings.append(sim.reading())
+    path = Flight.of(sim, readings, "You", hunt=True).save(tmp_path / "two")
+    again = Flight.load(path)
+    assert again.sim.config.world.drones == 2 and again.same_map(Simulation(seed=7))
+    for a, b in zip(readings, again.readings):
+        for name in ("position", "estimate", "velocity", "jammer_dbm", "bearing", "bearing_spread"):
+            assert np.array_equal(getattr(a.wing, name), getattr(b.wing, name)), name
+    assert np.array_equal(again.sim.wing.position, sim.wing.position)
+    assert again.sim.wing.finder.bearing == sim.wing.finder.bearing
+
+    def without(part):
+        return damaged(path, tmp_path / "bad.flight", lambda parts, about: parts.pop(part))
+    for part in ("wing_position", "wing_bearing"):      # two drones, but no word of where the second was
+        with pytest.raises(FlightError, match="second drone"):
+            Flight.load(without(part))
+    for part in ("wing_position", "wing_estimate"):     # nor may it be where no chart could show it
+        far = damaged(path, tmp_path / "bad.flight", lambda parts, about, part=part: parts.update({part: parts[part] * 1e30}))
+        with pytest.raises(FlightError, match="nowhere near the field"):
+            Flight.load(far)
+
+
+def test_a_flight_from_before_the_wingman_is_a_flight_of_one(tmp_path):
+    new = flown(seconds=1).save(tmp_path / "new")
+    old = Flight.load(damaged(new, tmp_path / "old.flight", lambda parts, about: about["config"]["world"].pop("drones")))
+    assert old.sim.config.world.drones == 1 and old.sim.wing is None and all(r.wing is None for r in old.readings)
+    with np.load(new) as stored:
+        assert not [name for name in stored.files if name.startswith("wing")]       # one drone: the file is as it was
 
 
 def test_a_flight_from_the_first_version_still_opens(tmp_path):

@@ -68,6 +68,22 @@ class DirectionFinder:
         self.bearing = (true_bearing + self._error) % (2 * math.pi)
 
 
+FIX_ANGLE = math.radians(15)    # bearing lines that cross at less run too nearly side by side to say where
+
+
+def fix(origin, angle: float, other_origin, other_angle: float, size: float) -> np.ndarray | None:
+    """Where two bearing lines cross, or None unless they do so on the field, in front of both drones and at a fair angle."""
+    way, other_way = (math.cos(angle), math.sin(angle)), (math.cos(other_angle), math.sin(other_angle))
+    apart = (float(other_origin[0]) - float(origin[0]), float(other_origin[1]) - float(origin[1]))
+    turn = way[0] * other_way[1] - way[1] * other_way[0]       # the sine of the angle between the two
+    if abs(turn) < math.sin(FIX_ANGLE):
+        return None
+    along = (apart[0] * other_way[1] - apart[1] * other_way[0]) / turn
+    other_along = (apart[0] * way[1] - apart[1] * way[0]) / turn
+    where = np.array([float(origin[0]) + along * way[0], float(origin[1]) + along * way[1]])
+    return where if along > 0 and other_along > 0 and where.min() >= 0 and where.max() <= size else None
+
+
 PATIENCE = 4.0              # s of no progress before the autopilot tries a detour
 
 
