@@ -19,8 +19,9 @@ from .recorder import clock_text
 from .theme import THEMES, mix
 from .units import GRID_CHOICES, UNITS, say_distance
 
+JAMMER_PACE = 3.0           # m/s, when the jammers are on the move
 MISSION_KEYS = (            # an environment keeps these to itself
-    ("Click", "Fly there; with Shift, afterwards"),
+    ("Click", "Fly there; Shift adds a point"),
     ("Arrows, W A S D", "Fly by hand; Shift is slow"),
     ("P", "Autopilot on or off"),
     ("B", "Start or end a hunt"),
@@ -58,21 +59,25 @@ def headline(app, reading) -> tuple[str, str, bool]:
     """``(title, sentence, alarm)`` for the state the drone is in."""
     sim, unit = app.sim, app.chart.unit
     if app.recorder.cursor is None and app.over:
-        flown = f"{clock_text(sim.time)} and {say_distance(sim.distance_flown, unit)} of flying"
+        flown, count = f"{clock_text(sim.time)} and {say_distance(sim.distance_flown, unit)}", len(sim.jammers)
         points = sim.hunt_score() if app.session.hunt else sim.score()
         score = f"Hunt score {points:.0f} of 100" if app.session.hunt else f"Score {points:.0f}"
         score += "." if app.watching or app.previous_best is None else f", best {max(points, app.previous_best):.0f}."
         if sim.status == REPORTED:
             off = say_distance(sim.guess_error, unit)
-            title = f"Found, {off} off" if sim.guess_error <= CLOSE_ENOUGH else f"Missed by {off}"
-            return title, f"{score} It took {flown}.", False
-        away = say_distance(sim.distance, unit)
+            if count == 1:
+                title = f"Found, {off} off" if sim.guess_error <= CLOSE_ENOUGH else f"Missed by {off}"
+                return title, f"{score} It took {flown}.", False
+            good = sum(find.error <= CLOSE_ENOUGH for find in sim.finds)
+            return f"{good} of {count} found", f"{score} The worst report was {off} off.", False
+        away, which = say_distance(sim.distance, unit), "the jammer" if count == 1 else "the next jammer"
         if sim.status == CAPTURED:
             left = f", {sim.energy:.0f} % battery left" if sim.config.world.use_energy else ""
-            return "Jammer found", f"{score} It took {flown}{left}.", False
+            return "Jammer found" if count == 1 else f"All {count} jammers found", f"{score} It took {flown}{left}.", False
         if sim.status == NO_ENERGY:
-            return "Battery empty", f"{score} It came down {away} short of the jammer after {flown}.", False
-        return ("Out of steps" if sim.status == FLYING else "Out of time"), f"{score} The jammer was still {away} away.", False
+            return "Battery empty", f"{score} It fell {away} short of {which}.", False
+        title = "Out of steps" if sim.status == FLYING else "Out of time"
+        return title, f"{score} It was still {away} from {which}.", False
     if app.chart.blind and app.recorder.cursor is None:
         title = {"lost": "GPS lost", "degraded": "GPS weakening"}.get(reading.gps, "GPS locked")
         mark = app.session.mark
@@ -108,10 +113,14 @@ class Panel:
         if self.app.tab not in tabs_of(self.app):
             self.app.tab = "Receiver"
         y = self.draw_headline(target, rect, reading)
-        # With large text there is no room for both, and a list or a form needs it more.
-        if self.app.tab == "Receiver" or rect.height >= pen.px(780):
+        # In a short column the gauges go below the tabs, and only the Receiver shows them:
+        # a list or a form needs the room more.  The tabs stay in one place either way.
+        roomy = rect.height >= pen.px(760)
+        if roomy:
             y = self._draw_gauges(target, pygame.Rect(rect.x, y + pen.px(16), rect.width, 0), reading, frame)
         y = self._draw_tabs(target, pygame.Rect(rect.x, y + pen.px(14), rect.width, pen.px(34)))
+        if not roomy and self.app.tab == "Receiver":
+            y = self._draw_gauges(target, pygame.Rect(rect.x, y + pen.px(14), rect.width, 0), reading, frame) - pen.px(6)
         body = pygame.Rect(rect.x, y + pen.px(16), rect.width, rect.bottom - y - pen.px(16))
         tab = self.app.tab
         if tab == "Receiver":
@@ -160,14 +169,14 @@ class Panel:
         y, right = strip.y + pen.px(16) + 2 * pen.px(34) + pen.px(2), edges[1]
         if app.external and app.sim.number is None:
             return
-        pen.text(target, "Mission", (right - pen.px(214), y + pen.px(11)), "body", theme.quiet, "midleft")
-        if app.external or app.watching or app.bare:
+        fixed = app.external or app.watching or app.bare
+        label = "Enter flies it" if ui.typing == "number" and not fixed else "Mission"
+        pen.text(target, label, (right - pen.px(214), y + pen.px(11)), "body", theme.quiet, "midleft")
+        if fixed:
             number = "without a number" if app.sim.number is None else str(app.sim.number)
             pen.text(target, number, (right, y + pen.px(11)), "strong", theme.ink, "midright")
             return
-        if ui.typing == "number":
-            pen.text(target, "Enter flies it", (right - pen.px(104), y + pen.px(11)), "note", theme.quiet, "midright")
-        box = pygame.Rect(right - pen.px(94), y, pen.px(94), pen.px(23))
+        box = pygame.Rect(right - pen.px(112), y, pen.px(112), pen.px(23))      # room for nine digits
         entered = ui.number_field(target, "number", box, app.sim.number)
         if entered is not None:
             app.new_mission(entered)
@@ -182,6 +191,10 @@ class Panel:
         known = app.chart.jammer_visible(reading)
         bearing = symbols.compass(reading.bearing)
         away = say_distance(reading.distance, app.chart.unit) if known else "Not found"
+        left = int(reading.active.sum())
+        about = f"{away}, bearing {bearing:03d}°"
+        if len(reading.jammers) > 1:        # the bearing is the lobe's; here is how many are left
+            about = "All dealt with" if not left else f"{left} left, nearest {away}" if known else f"{left} left to find"
         # A receiver that lost its lock needs a stronger signal to get it back.
         needed = radio.reacquire_threshold if reading.gps == "lost" else radio.tracking_threshold
         rows = (
@@ -190,8 +203,7 @@ class Panel:
              f"{f'{reading.cn0:.0f} dB-Hz' if reading.cn0 >= 1 else 'No signal'}, needs {needed:.0f}"),
             ("Telemetry", None, 0, 32, None, errors > 0,
              f"{errors} of {len(frame.sent)} bits wrong" if errors else "All bits correct"),
-            ("Jammer", reading.distance if known else None, 0, 0.75 * world.size, None, False,
-             f"{away}, bearing {bearing:03d}°"),
+            ("Jammer", reading.distance if known and left else None, 0, 0.75 * world.size, None, False, about),
         )
         step, bar_x = pen.px(29), rect.x + pen.px(96)
         value_width = pen.px(212)
@@ -339,7 +351,7 @@ class Panel:
                 "These are the settings of the saved flight. The chart is yours."
             note = pen.text(target, pen.fit(words, "note", rect.width), (rect.x, y), "note", app.theme.quiet)
             y = note.bottom + pen.px(6)
-        line = min(pen.px(35), (rect.bottom - y - 2 * apart) // 16)
+        line = min(pen.px(35), (rect.bottom - y - 2 * apart) // 17)
         self._tall = min(pen.px(30), line - 3)
         ui.locked = app.external or app.watching
 
@@ -371,6 +383,16 @@ class Panel:
                                      f"{clock_text(world.mission_time_limit)} minutes", world.use_time)
         y = self._rule(target, rect, y + line, apart)
 
+        space = self._row(target, rect, y, "Jammers")
+        picked = ui.choice(target, "jammers", pygame.Rect(space.x, y, half - pen.px(16), space.height), (1, 2, 3), world.jammers)
+        if picked and picked != world.jammers:
+            app.set_jammers(picked)
+            return
+        moving = ui.tick_box(target, "moving", pygame.Rect(space.x + half, y, half, space.height), "On the move",
+                             world.jammer_speed > 0)
+        if moving != (world.jammer_speed > 0):
+            world.jammer_speed = JAMMER_PACE if moving else 0.0
+        y += line
         value = self._slide(target, rect, y, "Jammer power", radio.jammer_eirp_dbm, -15, 25, 1,
                             f"{radio.jammer_eirp_dbm:+.0f} dBm")
         if value is not None:
@@ -451,14 +473,15 @@ class Panel:
         entries = (
             ("Drone", self._show_drone), ("Where it thinks it is", self._show_belief),
             ("Path flown and believed", self._show_paths), ("Compass, 3 means 030°", self._show_compass),
-            ("Jammer", self._show_jammer), ("Bearing of the signal", self._show_bearing),
+            ("Jammer", self._show_jammer), ("Where the signal comes from", self._show_bearing),
             ("Edge of usable GPS", self._show_limit), ("Height lines, every 5 dB", self._show_contours),
             ("Obstacle, blocks radio", self._show_obstacle), ("Moving obstacle", self._show_moving),
             ("Rain and wind", self._show_weather), ("Wind, 8 m/s to 090°", self._show_barb),
-            ("Route", self._show_route), ("Your mark in a hunt", self._show_mark))
+            ("Route", self._show_route), ("Your mark in a hunt", self._show_mark),
+            ("Bearing line you drew", self._show_line), ("Flight you compare with", self._show_rival))
         keys = VIEW_KEYS if self.app.external else MISSION_KEYS + VIEW_KEYS
         if self.app.external:
-            entries = entries[:-2]
+            entries = entries[:-4]
         key_step, wide = pen.height("body") + 1, rect.width >= pen.px(640)
         if wide and rect.height >= len(keys) * key_step:
             half = rect.width * 47 // 100
@@ -501,6 +524,18 @@ class Panel:
         pen, theme = self.app.pen, self.app.theme
         dashes(target, theme.nav, [(x - pen.px(24), y), (x + pen.px(8), y)], 6 * pen.scale, 4 * pen.scale, 1.8 * pen.scale)
         symbols.waypoint(pen, target, (x + pen.px(12), y), theme.nav, theme.paper)
+
+    def _show_line(self, target, x, y) -> None:
+        pen, theme = self.app.pen, self.app.theme
+        ends = [(x - pen.px(20), y + pen.px(6)), (x + pen.px(24), y - pen.px(7))]
+        dashes(target, theme.jam, ends, 9 * pen.scale, 5 * pen.scale, 1.5 * pen.scale)
+        pen.disc(target, ends[0], pen.px(3), theme.jam, theme.paper)
+
+    def _show_rival(self, target, x, y) -> None:
+        pen, theme = self.app.pen, self.app.theme
+        for color, width in ((theme.ink, 4.9), (theme.paper, 2.4)):
+            stroke(target, color, (x - pen.px(24), y + pen.px(8)), (x + pen.px(2), y + pen.px(8)), width * pen.scale)
+        symbols.drone(pen, target, (x + pen.px(12), y - pen.px(2)), math.pi / 2, theme.ink, theme.paper, 24)
 
     def _show_mark(self, target, x, y) -> None:
         symbols.mark(self.app.pen, target, (x, y), self.app.theme.nav, self.app.theme.paper, 30)

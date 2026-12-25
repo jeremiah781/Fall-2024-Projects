@@ -191,6 +191,7 @@ def test_arguments_win_over_config_and_preset_and_the_config_is_left_alone():
 def test_the_step_limit_of_gym_make_is_the_limit(tmp_path):
     log = tmp_path / "log.csv"
     env = gym.make("DroneJammer-v0", max_episode_steps=5, use_logging=True, log_path=str(log))
+    assert not env.unwrapped.window_closed          # what wrappers do not pass on is reached this way
     for _ in range(2):
         env.reset(seed=0)
         truncated = False
@@ -274,3 +275,22 @@ def test_the_window_starts_a_mission_when_the_episode_was_over():
     app = App(env.sim, offscreen=True, size=(900, 600))
     assert app.sim.status == "flying"
     app.close()
+
+
+def test_without_the_radio_picture_everything_else_is_the_same():
+    whole, short = DroneJammerEnv(), DroneJammerEnv(spectrogram=False)
+    a, b = whole.reset(seed=4)[0], short.reset(seed=4)[0]
+    assert short.observation_space.shape == (16,) and np.array_equal(a[-16:], b)
+    for action in (3, 3, 1, 6):
+        (a, r, *_), (b, q, *_, info) = whole.step(action), short.step(action)
+        assert np.array_equal(a[-16:], b) and r == q and info["bit_errors"] is None
+    assert short.observation_space.contains(b)
+
+
+def test_several_jammers_in_the_environment():
+    env = DroneJammerEnv(jammers=3, jammer_speed=2.0, spectrogram=False)
+    observation, info = env.reset(seed=1)
+    assert info["jammers_left"] == 3 and np.allclose(observation[2:4] * 1000, env.sim.jammer, atol=0.01)
+    for wrong in ({"jammers": 0}, {"jammers": 4}, {"jammer_speed": -1}):
+        with pytest.raises(ValueError, match="jammer"):
+            DroneJammerEnv(**wrong)

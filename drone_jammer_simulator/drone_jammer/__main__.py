@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import sys
 from pathlib import Path
 
@@ -27,6 +28,8 @@ def parse(arguments=None) -> argparse.Namespace:
         parser.error("--mission must be from 0 to 999999999")
     if options.gif and not options.flight:
         parser.error("--gif needs a saved flight: python -m drone_jammer my.flight --gif my.gif")
+    if options.gif and options.gif.suffix.lower() != ".gif":
+        options.gif = options.gif.with_name(options.gif.name + ".gif")
     return options
 
 
@@ -42,24 +45,34 @@ def main(arguments=None) -> None:
         sys.exit(str(problem))
     if options.gif:
         from .gui.movie import make_gif
-        count = make_gif(flight, options.gif, options.theme or "day", options.unit or "m", rival)
+        try:
+            options.gif.parent.mkdir(parents=True, exist_ok=True)
+            with open(options.gif, "ab"):       # better to learn now than after the whole film is made
+                pass
+            count = make_gif(flight, options.gif, options.theme or "day", options.unit or "m", rival)
+        except OSError as problem:
+            sys.exit(f"{options.gif} could not be written: {problem.strerror or problem}")
         print(f"Wrote {options.gif}, {count} pictures.")
         return
 
     from .gui.app import App
-    config = Config()
+    # Flying against a saved flight means flying what it flew: its map, its settings, its game.
+    racing = rival is not None and flight is None
+    config = copy.deepcopy(rival.sim.config) if racing else Config()
     if options.jammer:
         config.radio.jammer_kind = options.jammer
     number = options.mission
-    if number is None and rival is not None and flight is None:
-        number = rival.sim.number           # to fly against it
+    if number is None and racing:
+        number = rival.sim.number
     sim = Simulation(config, seed=number)
-    if options.preset:
-        sim.apply_preset(options.preset)
+    preset = options.preset or (rival.sim.preset if racing and rival.sim.preset != "Custom" else None)
+    if preset:
+        sim.apply_preset(preset)
         sim.start(sim.number)               # so the obstacles follow the preset too
     app = App(sim, theme=options.theme, fullscreen=options.fullscreen, compact=options.compact,
-              hunt=True if options.hunt else None, text_size=options.text_size.capitalize() if options.text_size else None,
-              remember=not (options.preset or options.jammer))
+              hunt=True if options.hunt else rival.hunt if racing else None,
+              text_size=options.text_size.capitalize() if options.text_size else None,
+              remember=not (options.preset or options.jammer or racing))
     if options.unit:
         app.chart.unit = options.unit
     if flight:

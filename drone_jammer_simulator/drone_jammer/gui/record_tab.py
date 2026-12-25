@@ -44,36 +44,43 @@ class RecordTab:
         if picked:
             self.group = group = picked
             self._offset, self.chosen = 0, None
-        entries = app.record.select(group)
-        y = row.bottom + pen.px(9)
-        pen.text(target, pen.fit(self._summary(entries, group), "body", rect.width), (rect.x, y), "body", theme.ink)
+        entries, counted = app.record.select(group), app.record.counted(group)
+        y = top = row.bottom + pen.px(9)
+        words = self._summary(entries, counted, group)
         y += pen.height("body") + pen.px(8)
 
         buttons = 2 * pen.px(34) + pen.height("note") + pen.px(8)
         table = 5 * (pen.height("body") + pen.px(4))
         tall = min(pen.px(118), rect.bottom - y - buttons - table)
         if app.rival_flight:
-            tall = 5 * (pen.height("body") + 1) + pen.px(8)
+            tall = (5 if app.rival_flight.hunt == app.session.hunt else 4) * (pen.height("body") + 1) + pen.px(8)
             self._draw_comparison(target, pygame.Rect(rect.x, y, rect.width, tall))
             y += tall + pen.px(8)
-        elif entries and tall >= pen.px(60):
-            self._draw_scores(target, pygame.Rect(rect.x, y, rect.width, tall), entries, group)
+        elif entries and tall >= pen.px(60):        # pointing at a dot says which mission it is
+            words = self._draw_scores(target, pygame.Rect(rect.x, y, rect.width, tall), entries, group) or words
             y += tall + pen.px(10)
-        self._draw_table(target, pygame.Rect(rect.x, y, rect.width, rect.bottom - buttons - pen.px(6) - y), entries)
+        pen.text(target, pen.fit(words, "body", rect.width), (rect.x, top), "body", theme.ink)
+        self._draw_table(target, pygame.Rect(rect.x, y, rect.width, rect.bottom - buttons - pen.px(6) - y), entries, counted)
         self._draw_buttons(target, pygame.Rect(rect.x, rect.bottom - buttons, rect.width, buttons))
 
     @staticmethod
-    def _summary(entries, group) -> str:
+    def _summary(entries, counted, group) -> str:
         if not entries:
             return {"Hunts": "No hunts yet. Press B to start one.",
                     "By hand": "Nothing flown by hand yet. Click the map to fly there.",
                     "Autopilot": "The autopilot has not finished a mission yet."}[group]
-        found, best = sum(e.found for e in entries), max(entries, key=lambda e: e.score)
-        flown = f"{len(entries)} {'hunt' if group == 'Hunts' else 'mission'}{'s' if len(entries) > 1 else ''}"
-        return f"{flown}, {found} jammer{'' if found == 1 else 's'} found. Best score {best.score:.0f}, on mission {best.mission}."
+        if not counted:
+            return "Only repeats so far. A hunt counts the first time its map is flown."
+        found, best = sum(e.found for e in counted), max(counted, key=lambda e: e.score)
+        flown = f"{len(counted)} {'hunt' if group == 'Hunts' else 'mission'}{'s' if len(counted) > 1 else ''}"
+        words = f"{flown}, {found} found. Best score {best.score:.0f}, on mission {best.mission}."
+        return words + (" Repeats, in brackets, do not count." if len(counted) < len(entries) else "")
 
-    def _draw_scores(self, target, rect, entries, group) -> None:
-        """One dot per mission, oldest on the left: filled where the jammer was found."""
+    def _draw_scores(self, target, rect, entries, group) -> str | None:
+        """One dot per mission, oldest on the left: filled where the jammer was found.
+
+        Returns what to say about the dot under the pointer, if there is one.
+        """
         pen, ui, theme = self.app.pen, self.app.ui, self.app.theme
         low, high, ticks = (0, 100, (0, 50, 100)) if group == "Hunts" else (-100, 160, (-100, 0, 100))
         plot = pygame.Rect(rect.x + pen.px(38), rect.y + pen.px(8), rect.width - pen.px(48), rect.height - pen.px(16))
@@ -94,14 +101,14 @@ class RecordTab:
             away = math.dist(at, ui.mouse)
             if away < reach:
                 near, reach = (entry, at), away
-        _, clicked = ui.control("scores", plot.inflate(pen.px(8), pen.px(12)))
+        over, clicked = ui.control("scores", plot.inflate(pen.px(8), pen.px(12)))
         if near:
             entry, at = near
-            words = f"Mission {entry.mission}: {entry.score:.0f}, {self._result(entry).lower()}"
-            pen.text(target, words, (min(at[0] + pen.px(10), rect.right - pen.width(words, "note")), at[1] - pen.px(20)),
-                     "note", theme.ink, halo=theme.paper)
+            pygame.draw.circle(target, theme.ink, [round(v) for v in at], pen.px(8), max(1, pen.px(1.4)))
             if clicked:
                 self.chosen = entry
+            return f"Mission {entry.mission} on {say_when(entry.when)}: score {entry.score:.0f}, {self._result(entry).lower()}."
+        return None if all(e.found for e in shown) else "Hollow dots: the jammer was not found." if over else None
 
     def _result(self, entry) -> str:
         if entry.outcome == "reported":
@@ -109,7 +116,7 @@ class RecordTab:
             return f"Found, {off} off" if entry.found else f"Missed by {off}"
         return OUTCOMES.get(entry.outcome, entry.outcome.capitalize())
 
-    def _draw_table(self, target, rect, entries) -> None:
+    def _draw_table(self, target, rect, entries, counted) -> None:
         pen, ui, theme = self.app.pen, self.app.ui, self.app.theme
         columns = [("Mission", 0.0), ("When", 0.18), ("Result", 0.44), ("Time", 0.78), ("Score", 0.90)]
         for name, part in columns:
@@ -128,7 +135,8 @@ class RecordTab:
             if chosen or over:
                 pygame.draw.rect(target, theme.ink if chosen else mix(theme.paper, theme.ink, 0.08), line)
             ink = theme.paper if chosen else theme.ink
-            cells = (str(entry.mission), say_when(entry.when), self._result(entry), clock_text(entry.seconds), f"{entry.score:.0f}")
+            score = f"{entry.score:.0f}" if any(entry is e for e in counted) else f"({entry.score:.0f})"
+            cells = (str(entry.mission), say_when(entry.when), self._result(entry), clock_text(entry.seconds), score)
             for (name, part), words in zip(columns, cells):
                 if name == "Score":
                     pen.text(target, words, (line.right - pen.px(8), line.centery), "strong", ink, "midright")
@@ -167,7 +175,7 @@ class RecordTab:
             return clicked
         if button("again", rect.x, y, third, "Fly it again"):
             if entry:
-                app.new_mission(entry.mission)
+                app.fly_mission(entry.mission, entry.game == "hunt")
                 app.say(f"Mission {entry.mission}, from the start.")
             else:
                 app.fly_again()
@@ -209,7 +217,10 @@ class RecordTab:
         if flight is None:
             return
         if not flight.same_map(app.sim):
-            app.new_mission(entry.mission)
+            app.fly_mission(entry.mission, flight.hunt)
+            if not flight.same_map(app.sim):
+                app.say("That flight was flown with other settings: a field of another size, or other jammers.", 7)
+                return
             app.say(f"Mission {entry.mission}, against the flight of {say_when(entry.when)}.", 6)
         app.compare(flight)
 
@@ -228,8 +239,9 @@ class RecordTab:
                     pygame.draw.line(target, shade, (at.x - pen.px(34), y), (at.x - pen.px(8), y), max(1, pen.px(width)))
         rows = [("Result", lambda f: self._ending(f)), ("Time and distance", lambda f:
                 f"{clock_text(f.sim.time)}, {say_distance(f.sim.distance_flown, unit)}"),
-                ("Without GPS", lambda f: f"{f.seconds_without_gps:.0f} s"),
-                ("Score", lambda f: f"{f.score:.0f}")]
+                ("Without GPS", lambda f: f"{f.seconds_without_gps:.0f} s")]
+        if mine.hunt == other.hunt:         # a hunt is scored from 0 to 100, a flight on another scale
+            rows.append(("Hunt score" if mine.hunt else "Score", lambda f: f"{f.score:.0f}"))
         for i, (label, figure) in enumerate(rows):
             y = rect.y + (i + 1) * tall + 2
             pen.text(target, label, (rect.x, y), "body", theme.quiet)

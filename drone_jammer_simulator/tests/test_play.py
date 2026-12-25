@@ -89,7 +89,7 @@ def test_flying_onto_the_jammer_also_ends_a_hunt(app):
     app.sim.navigator.estimate = app.sim.position.copy()
     app.fly_to(app.sim.jammer)
     pass_time(app, 3)
-    assert app.sim.status == CAPTURED and app.sim.hunt_score() > 95
+    assert app.sim.status == CAPTURED and 45 < app.sim.hunt_score() < 60        # found, but not from a distance
 
 
 def test_bearing_lines_start_where_the_drone_thinks_it_is(app):
@@ -510,4 +510,190 @@ def test_the_training_example_learns_something(tmp_path, monkeypatch):
     nudged = [w.copy() for w in base]
     nudged[0][4, 2] += 1e-6
     assert (goal(nudged) - goal(base)) / 1e-6 == pytest.approx(slope[4, 2], rel=1e-3)
+    sys.modules.pop("train")
+
+
+# -- what a review found -------------------------------------------------------------
+def test_an_empty_battery_reports_the_mark(app):
+    app.set_hunt(True)
+    pass_time(app, 1)
+    right_click(app, on_chart(app, app.sim.jammer + [20.0, 0.0]))
+    app.sim.energy = 0.001
+    app.fly_to(free_point(app))
+    pass_time(app, 2)
+    assert app.sim.status == REPORTED and app.sim.guess_error == pytest.approx(20, abs=2)
+    assert "counts as the report" in app._notice and app.record.entries[-1].found
+
+
+def test_the_other_flight_stays_hidden_during_a_hunt(app, tmp_path):
+    rival = flown(app.sim.next_number(), 60.0)
+    app.set_hunt(True)
+    assert rival.same_map(app.sim)
+    app.compare(rival)
+    pass_time(app, 1, draw=True)
+    assert app.rival is not None and app.chart.rival is None
+    right_click(app, on_chart(app, app.sim.position))
+    press(app, pygame.K_RETURN)
+    app.draw()
+    assert app.chart.rival is not None
+
+
+def test_a_repeated_hunt_sets_no_best(app):
+    app.set_hunt(True)
+    number = app.sim.number
+    for spot in ((30.0, 30.0), app.sim.jammer):         # a wild guess, then the answer that was shown
+        app.place_mark(spot)
+        app.report()
+        app.fly_again()
+    assert [round(e.score) for e in app.record.entries] == [0, 100] and app.record.entries[1].mission == number
+    assert app.record.best("Hunts") == pytest.approx(0, abs=0.5) and app.previous_best is None
+
+
+def test_a_recorded_hunt_is_flown_again_as_a_hunt(app):
+    app.record.add(flown(30, 3.0, hunt=True), "Custom")
+    app.tab = "Record"
+    app.panel.record.group = "Hunts"
+    assert not app.session.hunt and app.autopilot
+    click(app, places(app)[("row", 0)].center)
+    click(app, places(app)["again"].center)
+    assert app.session.hunt and not app.autopilot and app.sim.number == 30
+    app.fly_mission(31, hunt=False)
+    assert not app.session.hunt and app.autopilot
+    app.toggle_autopilot()
+    app.fly_mission(32, hunt=False)                     # the same game: whoever flew by hand goes on doing so
+    assert not app.autopilot
+
+
+def test_a_watched_flight_shows_the_ground_it_flew_over(app, tmp_path):
+    app.chart.survey = True
+    app.open_flight(flown(9, 20.0))
+    assert app.chart.surveyed.sum() > 100
+    press(app, pygame.K_p)
+    assert "autopilot" not in app._notice.lower()
+    app.compare(flown(9, 10.0))
+    assert app.rival is not None
+    press(app, pygame.K_ESCAPE)
+    assert not app.watching and app.rival is None       # that comparison belonged to the other map
+    nameless = flown(9, 5.0)
+    nameless.sim.number = None                          # as from an episode that was reset without a seed
+    app.open_flight(nameless)
+    press(app, pygame.K_z)
+    assert app.watching and "no mission number" in app._notice
+
+
+def test_the_notes_never_hold_a_flight_unseen(home):
+    app = App(Simulation(seed=5), size=(1280, 800))
+    press(app, pygame.K_i)
+    pass_time(app, 1, draw=True)
+    assert app.tips.active and app.sim.time > 0.9       # the block view hides them, so the flight goes on
+    press(app, pygame.K_F1)
+    assert not app.chart.oblique and app.tips.shown(app)
+    app.set_hunt(True)
+    number = app.sim.number
+    press(app, pygame.K_F1)
+    app.draw()
+    assert "tip skip" in places(app) and app.tips._point(app, "limit", app.recorder.reading) is None
+    for _ in range(3):
+        click(app, places(app)["tip next"].center)
+    assert "tip skip" not in places(app)
+    click(app, places(app)["tip next"].center)
+    assert not app.tips.active and app.sim.number == number
+    app.close()
+
+
+def test_a_compact_first_start_keeps_the_notes_for_later(home):
+    app = App(Simulation(seed=5), size=(900, 1060), compact=True)
+    pass_time(app, 1, draw=True)
+    click(app, app.chart.rect.center)
+    assert app.sim.time > 0.9 and not app.tips.seen
+    app._save_preferences()
+    app.close()
+    app = App(Simulation(seed=5), size=(1280, 800))
+    assert app.tips.shown(app)
+    app.close()
+
+
+def test_the_block_view_says_why_a_click_does_nothing(app):
+    app.set_hunt(True)
+    app.draw_bearing()
+    app.place_mark((300, 300))
+    app.fly_to(free_point(app))
+    app.chart.oblique = True
+    app.draw()                                          # bearings, route and mark lie on the relief
+    route = list(app.session.route)
+    click(app, app.chart.rect.center)
+    right_click(app, app.chart.rect.center)
+    assert "Press I" in app._notice and len(app.session.route) == len(route) and np.allclose(app.session.mark, (300, 300))
+
+
+# -- several jammers, and jammers on the move ----------------------------------------------
+def test_a_hunt_for_two_jammers(app):
+    app.set_hunt(True)
+    app.tab = "Setup"
+    click(app, places(app)[("jammers", 2)].center)
+    assert len(app.sim.jammers) == 2 and app.session.hunt and app.sim.time == 0
+    app.draw_bearing()
+    first, second = app.sim.jammers.copy()
+    app.place_mark(first + [0.0, 25.0])
+    app.report()
+    app.draw()
+    assert app.sim.status == FLYING and app.session.mark is None and not app.session.bearings
+    assert "One more to find" in app._notice and app.chart.visible_jammers(app.recorder.reading) == [0]
+    app.place_mark(second + [10.0, 0.0])
+    app.report()
+    app.draw()
+    assert app.sim.status == REPORTED and app.chart.visible_jammers(app.recorder.reading) == [0, 1]
+    entry = app.record.entries[-1]
+    assert entry.found and entry.off_by == pytest.approx(25, abs=0.5)
+
+
+def test_the_map_follows_a_jammer_on_the_move(app):
+    app.tab = "Setup"
+    click(app, places(app)["moving"].center)
+    assert app.sim.config.world.jammer_speed > 0
+    app.draw()
+    before, start = app.chart._heights.version, app.sim.jammer.copy()
+    pass_time(app, 6, draw=True)
+    assert np.linalg.norm(app.sim.jammer - start) > 8 and app.chart._heights.version > before
+    app.recorder.cursor = 0.0                           # looking back shows it where it was
+    shown = app._shown_reading()
+    assert np.allclose(shown.jammers[0], start)
+
+
+def test_racing_uses_the_settings_of_the_flight(home, tmp_path, monkeypatch):
+    sim = Simulation(seed=77)
+    sim.apply_preset("Challenging")
+    sim.start(77)
+    rival = Flight.of(sim, [sim.reading()], "Agent").save(tmp_path / "agent")
+    home.mkdir()
+    (home / "preferences.json").write_text(json.dumps({"hunt": True, "tips_seen": True}))
+    seen = []
+    monkeypatch.setattr(App, "run", lambda app: (seen.append((app.sim.preset, app.session.hunt, app.sim.number,
+                                                              app.rival is not None)), app._save_preferences(), app.close()))
+    main(["--compare", str(rival)])
+    assert seen == [("Challenging", False, 77, True)]
+    assert json.loads((home / "preferences.json").read_text())["hunt"] is True      # what was chosen before stays
+
+
+def test_a_gif_goes_where_it_is_told(tmp_path):
+    assert parse(["a.flight", "--gif", "film"]).gif.name == "film.gif"
+    path = flown(5, 2.0).save(tmp_path / "f")
+    main([str(path), "--gif", str(tmp_path / "new folder" / "out.gif")])
+    assert (tmp_path / "new folder" / "out.gif").stat().st_size > 10_000
+    with pytest.raises(SystemExit, match="could not be written"):
+        main([str(path), "--gif", str(path / "inside a file.gif")])
+
+
+def test_the_training_example_keeps_names_as_given(tmp_path, monkeypatch, capsys):
+    monkeypatch.syspath_prepend("examples")
+    import train
+    policy = train.Policy(0)
+    policy.save(tmp_path / "my agent")
+    assert (tmp_path / "my agent").exists() and train.Policy.load(tmp_path / "my agent").weights[0].shape == (32, 12)
+    monkeypatch.setattr(sys, "argv", ["train.py", "--mission", "5", "--agent", str(tmp_path / "my agent")])
+    train.main()
+    assert f'--compare "{tmp_path / "agent-5.flight"}"' in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", ["train.py", "--mission", "-5"])
+    with pytest.raises(SystemExit):
+        train.main()
     sys.modules.pop("train")

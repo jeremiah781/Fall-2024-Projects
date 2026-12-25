@@ -45,8 +45,11 @@ def drone(pen: Pen, target, center, heading: float, color, rim, size=34, hollow=
     pen.stamp(target, pen.symbol(("drone", turn, color, rim, hollow), pixels, paint), center)
 
 
-def jammer(pen: Pen, target, center, color, rim, size=46):
-    """The chart symbol for a lighted mast, with the light replaced by radio arcs."""
+def jammer(pen: Pen, target, center, color, rim, size=46, sending=True):
+    """The chart symbol for a lighted mast, with the light replaced by radio arcs.
+
+    A jammer that has been dealt with keeps its mast and loses the arcs.
+    """
     pixels = pen.px(size)
 
     def paint(big, f):
@@ -59,7 +62,7 @@ def jammer(pen: Pen, target, center, color, rim, size=46):
                 pygame.draw.circle(big, shade, (cx + foot * u, base), thick / 2)
             pygame.draw.circle(big, shade, (cx, 16 * u), (3.4 + extra) * u)
             pygame.draw.circle(big, shade, (cx, base), (2.2 + extra) * u)
-            for radius in (9, 15):
+            for radius in (9, 15) if sending else ():
                 for side in (0, 180):
                     points = []
                     for step in range(-9, 10):
@@ -68,7 +71,7 @@ def jammer(pen: Pen, target, center, color, rim, size=46):
                     pygame.draw.lines(big, shade, False, points, max(1, round((2.2 + 2 * extra) * u)))
                     for end in (points[0], points[-1]):
                         pygame.draw.circle(big, shade, end, max(1, round((1.1 + extra) * u)))
-    symbol = pen.symbol(("jammer", color, rim), pixels, paint)
+    symbol = pen.symbol(("jammer", color, rim, sending), pixels, paint)
     # The foot of the mast, not the middle of the picture, marks the position.
     pen.stamp(target, symbol, (center[0], center[1] - pixels * (37 / 46 - 0.5)))
 

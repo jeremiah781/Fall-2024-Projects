@@ -46,9 +46,13 @@ Press `B` and the jammer disappears from the chart, which now fills in only wher
 1. **Take a bearing.** The magenta lobe points at the jammer. `O` rules a line along it.
 2. **Take another from somewhere else.** Click the map to fly there; Shift-click adds more points. The lines cross near the jammer.
 3. **Mark the spot** with a right-click, and move the mark as you learn more.
-4. **Report it** with Enter. Being 40 m off costs half the points, and so does using up the clock.
+4. **Report it** with Enter. Being 80 m off costs half the points, and so does using up the clock.
+
+The skill is to find the jammer from a distance: flying right onto it also ends the hunt, but for half the points, and staying 200 m away keeps them all. The battery lasts 1,000 m; if it or the clock runs out, your mark counts as your report.
 
 Close to the jammer GPS fails, and the drone then goes by dead reckoning: it flies to where it *thinks* your point is, and your bearing lines start from where it thinks *it* is.
+
+Setup can hide two or three jammers, to be reported one after the other, and set them on the move, which makes old bearing lines go stale.
 
 Every mission has a number, at the bottom right. Type a friend's number there and you both hunt the same jammer.
 
@@ -58,7 +62,7 @@ The **Record** tab lists the missions you have finished. Choose one to fly it ag
 
 ![A trained agent, in blue, against the autopilot](docs/race.gif)
 
-`Ctrl+S` saves the flight on the chart to a file and `Ctrl+G` makes a GIF of it. Drop a flight file on the window to open it, or to compare if it is the mission you are flying. Flight files hold only numbers, never code, so they are safe to open.
+`Ctrl+S` saves the flight on the chart to a file and `Ctrl+G` makes a GIF of it. Both go to `~/.drone_jammer`, in `saved` and `pictures`. Drop a flight file on the window to open it, or to compare if it is the mission you are flying. Flight files hold only numbers, never code, so they are safe to open.
 
 A gamepad works if SDL knows it: left stick to fly, right stick for the crosshair, A to mark, X for a bearing, Y to report, B for the autopilot. `V` turns the sound off.
 
@@ -89,7 +93,7 @@ observation, info = env.reset(seed=1)
 observation, reward, terminated, truncated, info = env.step(env.action_space.sample())
 ```
 
-The seed of an episode is its mission number, so `env.reset(seed=48213)` and mission 48213 in the window are the same map. `env.save_flight("agent")` writes the episode to `agent.flight`.
+The seed of an episode is its mission number, so `env.reset(seed=48213)` and mission 48213 in the window are the same map. `env.unwrapped.save_flight("agent")` writes the episode to `agent.flight`.
 
 ### An agent in about a minute
 
@@ -97,7 +101,7 @@ The seed of an episode is its mission number, so `env.reset(seed=48213)` and mis
 python examples/train.py
 ```
 
-This trains a small network with the simplest policy gradient, using nothing but NumPy, and then opens the window to show it flying. Training takes about 45 seconds. The agent then finds roughly nine jammers in ten on maps it has never seen; now and then it gets stuck behind an obstacle, because it remembers nothing. Then race it:
+This trains a small network with the simplest policy gradient, using nothing but NumPy, and then opens the window to show it flying. Training takes about 45 seconds. The agent then finds roughly nine jammers in ten on maps it has never seen; now and then it gets stuck: it keeps pressing its favourite heading against a wall, because its short practice flights rarely meet one. Drawing headings by chance instead of always taking the likeliest, or practising on longer flights, are two ways out worth trying. Then race it:
 
 ```bash
 python examples/train.py --mission 1259
@@ -115,7 +119,9 @@ python -m drone_jammer --mission 1259 --compare examples/agent-1259.flight
 
 `reveal_state=False` replaces the true drone position with the drone's own estimate and blanks the jammer position. That is the interesting problem: with the default, two subtractions solve it.
 
-**Episode end**: `terminated` when the jammer is reached or the battery is empty; `truncated` when the mission clock runs out after 300 s (3,000 steps), or after `max_episode_steps` if you set it. `gym.make(..., max_episode_steps=500)` also cuts the episode, but from outside: the time left still counts to 300 s and there is no `mission` summary. `DroneJammerEnv(max_episode_steps=500)` gives you both.
+`spectrogram=False` leaves the radio picture out: 16 numbers remain and a step takes a third of the time, which suits agents that are told where the jammer is. `jammers=2` or `3` hides several, and `jammer_speed=3.0` sets them wandering; the jammer in the observation is then the nearest that is still sending.
+
+**Episode end**: `terminated` when every jammer is reached or the battery is empty; `truncated` when the mission clock runs out after 300 s (3,000 steps), or after `max_episode_steps` if you set it. `gym.make(..., max_episode_steps=500)` also cuts the episode, but from outside: the time left still counts to 300 s and there is no `mission` summary. `DroneJammerEnv(max_episode_steps=500)` gives you both.
 
 **Reward**: 0.1 per metre closer, −0.05 per step, −1 per collision, −50 for an empty battery or the mission clock running out, and 100 plus up to 20 for the battery left on reaching the jammer. Progress cancels out over any detour, so circling earns nothing.
 

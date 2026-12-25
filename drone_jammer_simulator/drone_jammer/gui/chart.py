@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import math
 from collections import namedtuple
 from dataclasses import replace
@@ -117,9 +118,10 @@ class Chart:
         # The worker gets its own copy of the settings, and the key names all of them.
         radio, weather_db = replace(self.sim.config.radio), round(2 * weather_loss_db(reading.weather)) / 2
         field = copy.copy(self.sim.field)
-        field.radio = radio
+        field.radio, field.jammers, field.active = radio, reading.jammers.copy(), reading.active.copy()
         key = (id(self.sim.field), weather_db, radio.jammer_eirp_dbm, radio.jammer_kind,
-               np.round(reading.obstacles[:, :2] / 3).tobytes())
+               np.round(reading.obstacles[:, :2] / 3).tobytes(), np.round(reading.jammers / 4).tobytes(),
+               reading.active.tobytes())
         return self._heights.request(key, field, reading.obstacles, weather_db, radio)
 
     def _picture(self, painter):
@@ -153,14 +155,23 @@ class Chart:
         """The edge of usable GPS on the map as painted last, in metres."""
         return self._relief.picture.limit_lines if self._relief.picture else []
 
+    def visible_jammers(self, reading) -> list[int]:
+        """The jammers on the chart: all that were dealt with, and outside a hunt those on known ground."""
+        over = self.sim.status != "flying"
+        return [k for k, place in enumerate(reading.jammers)
+                if not reading.active[k] or (not self.blind and (over or self.is_surveyed(place)))]
+
     def jammer_visible(self, reading) -> bool:
-        if self.blind:
-            return False
-        return self.sim.status != "flying" or self.is_surveyed(self.sim.jammer)
+        """Is the jammer being looked for on the chart?"""
+        left = np.flatnonzero(reading.active)
+        if not len(left):
+            return True
+        nearest = left[np.argmin(np.linalg.norm(reading.jammers[left] - reading.position, axis=1))]
+        return int(nearest) in self.visible_jammers(reading)
 
     def symbol_places(self, reading) -> list:
-        """Where the drone and, if it is on the map, the jammer are drawn, in pixels."""
-        points = [reading.position] + ([self.sim.jammer] if self.jammer_visible(reading) else [])
+        """Where the drone and the jammers on the map are drawn, in pixels."""
+        points = [reading.position, *(reading.jammers[k] for k in self.visible_jammers(reading))]
         if self.oblique and self._block.picture:
             block = self._block.picture
             return (block.on_ground(points) * self.rect.width / block.pixels.shape[0] + self.rect.topleft).tolist()
@@ -181,9 +192,9 @@ class Chart:
             self._draw_lettering(target, reading)
             self._draw_rival_path(target, self.to_screen)
             self._draw_tracks(target)
-            self._draw_plans(target, reading)
+            self._draw_plans(target, reading, self.to_screen)
+            self._draw_rival(target, self.to_screen, self.to_screen(reading.position))
             self._draw_symbols(target, reading)
-            self._draw_rival(target, self.to_screen)
             if self.debug:
                 self._draw_debug(target, reading)
         target.set_clip(None)
@@ -198,6 +209,12 @@ class Chart:
                     stroke(target, self.theme.ink, *ends, 2)
             self._draw_tooltip(target, reading, cursor)
 
+    @staticmethod
+    def _loudest(reading):
+        """Where the height figures are counted from: a jammer that is sending, if there is one."""
+        left = np.flatnonzero(reading.active)
+        return reading.jammers[left[0]] if len(left) else None
+
     def _painted_view(self) -> tuple:
         """What to paint when zoomed in: more than shows, so that following the drone is free."""
         size, shown = self.sim.config.world.size, self.sim.config.world.size / self.zoom
@@ -211,7 +228,7 @@ class Chart:
         wanted = self._painted_view()
         side = round((wanted[2] - wanted[0]) * scale)
         relief = self._relief.request((self._heights.version, wanted, side, self.theme.name),
-                                      height, size, wanted, side, self.theme, self.sim.jammer)
+                                      height, size, wanted, side, self.theme, self._loudest(reading))
         surface, (x0, y0, x1, y1) = self._picture(self._relief), relief.view
         view, have = self.view, surface.get_width()
         covers = x0 <= view[0] + 0.01 and y0 <= view[1] + 0.01 and x1 >= view[2] - 0.01 and y1 >= view[3] - 0.01
@@ -246,10 +263,10 @@ class Chart:
 
     def _draw_block(self, target, reading) -> None:
         """The block diagram, with the moving things placed on its surface."""
-        theme, pen, sim, size = self.theme, self.pen, self.sim, self.sim.config.world.size
+        theme, pen, size = self.theme, self.pen, self.sim.config.world.size
         height, whole = self.height_map(reading), (0.0, 0.0, size, size)
         drape = self._drape.request((self._heights.version, self.rect.width, theme.name),
-                                    height, size, whole, self.rect.width, theme, sim.jammer)
+                                    height, size, whole, self.rect.width, theme, self._loudest(reading))
         stamp = int(self.surveyed.sum() / 60) if self.veiled else None
         block = self._block.request(
             (self._drape.version, round(self.azimuth, 3), self.turning, stamp), height, drape.pixels, size,
@@ -266,8 +283,10 @@ class Chart:
         self._draw_rival_path(target, place)
         if len(self.track) > 1:
             trail(target, theme.nav, place(self.track).tolist(), 2.4 * pen.scale, theme.land[2])
-        if self.jammer_visible(reading):
-            symbols.jammer(pen, target, place([sim.jammer])[0], theme.jam, theme.paper)
+        self._draw_plans(target, reading, place)
+        self._draw_rival(target, place, place(reading.position))
+        for k in self.visible_jammers(reading):
+            symbols.jammer(pen, target, place(reading.jammers[k]), theme.jam, theme.paper, sending=bool(reading.active[k]))
         ground = place([reading.position])[0]
         aloft = ground - (0, pen.px(52))
         pen.disc(target, ground, pen.px(3), theme.nav, theme.paper)
@@ -275,7 +294,6 @@ class Chart:
         step = block.turn(size / 2 + reading.velocity[0], size / 2 + reading.velocity[1])
         heading = math.atan2(step[1], step[0]) if reading.velocity.any() else math.pi / 2
         symbols.drone(pen, target, aloft, heading, theme.nav, theme.paper)
-        self._draw_rival(target, place)
         self._draw_north(target)
 
     def _draw_north(self, target) -> None:
@@ -372,21 +390,21 @@ class Chart:
         drone = self.to_screen(reading.position)
         busy = [(drone, pen.px(190))]
         boxes = [self._box(rect).inflate(pen.px(22), pen.px(22)) for rect in reading.obstacles]
-        mast = pygame.Rect(0, 0, 0, 0)
-        if self.jammer_visible(reading):
-            foot = self.to_screen(self.sim.jammer)
+        masts = []
+        for k in self.visible_jammers(reading):
+            foot = self.to_screen(reading.jammers[k])
             busy.append((foot, pen.px(130)))
-            mast = pygame.Rect(0, 0, pen.px(56), pen.px(56))
-            mast.midbottom = round(foot[0]), round(foot[1]) + pen.px(12)
+            masts.append(pygame.Rect(0, 0, pen.px(56), pen.px(56)))
+            masts[-1].midbottom = round(foot[0]), round(foot[1]) + pen.px(12)
         clutter = [self.to_screen(self.track)] if len(self.track) else []
-        if self.mark is not None and not self.blind:        # the line from the mark to the jammer
-            clutter.append(self.to_screen(np.linspace(self.mark, self.sim.jammer, 120)))
+        for find in self._answers(reading):                 # the lines from the reports to the jammers
+            clutter.append(self.to_screen(np.linspace(find.point, reading.jammers[find.index], 120)))
         if self.rival is not None:
             clutter.append(self.to_screen(self.rival[0]))
         for x, y, angle, level in self._relief.picture.labels:
             at = self.to_screen([x, y])
             clutter.append(at[None])
-            if (self.is_surveyed([x, y]) and room.collidepoint(at) and not mast.collidepoint(at)
+            if (self.is_surveyed([x, y]) and room.collidepoint(at) and not any(mast.collidepoint(at) for mast in masts)
                     and math.dist(at, drone) > pen.px(100) and not any(box.collidepoint(at) for box in boxes)):
                 ink = self.theme.paper if level >= 20 and self.theme.name != "High contrast" else self.theme.contour
                 tint = self.theme.land[int(np.clip(level / INTERVAL + SAFE_TINTS, 0, len(self.theme.land) - 1))]
@@ -481,43 +499,74 @@ class Chart:
 
     def _draw_rival_path(self, target, place) -> None:
         """The other flight: a cased line, as maps draw a road."""
-        if self.rival is not None and len(self.rival[0]) > 1:
-            trail(target, self.theme.paper, place(self.rival[0]).tolist(), 2.4 * self.pen.scale, self.theme.ink)
+        if self.rival is None or len(self.rival[0]) < 2:
+            return
+        points, width, window = place(self.rival[0]).tolist(), 2.4 * self.pen.scale, target.get_clip().inflate(16, 16)
+        for color, wide in ((self.theme.ink, width + 2.5 * self.pen.scale), (self.theme.paper, width)):
+            for a, b in itertools.pairwise(points):
+                if window.clipline(a, b):
+                    stroke(target, color, a, b, wide)
 
-    def _draw_rival(self, target, place) -> None:
-        """Its drone in ink, with the name of whoever flew it."""
+    def _draw_rival(self, target, place, own) -> None:
+        """Its drone in ink, with the name of whoever flew it, clear of the user's own drone at ``own``."""
         if self.rival is None:
             return
         _, position, name = self.rival
         theme, pen, at = self.theme, self.pen, place(position)
         symbols.drone(pen, target, at, math.pi / 2, theme.ink, theme.paper, 28)
-        pen.text(target, name, (at[0] + pen.px(18), at[1]), "strong", theme.ink, "midleft", halo=theme.paper)
+        wide, gap = pen.width(name, "strong"), pen.px(18)
+        label = pygame.Rect(at[0] + gap, at[1] - pen.px(10), wide, pen.px(20))
+        left = label.right > self.rect.right - 4 or label.inflate(pen.px(30), pen.px(30)).collidepoint(own)
+        pen.text(target, name, (at[0] - gap, at[1]) if left else (at[0] + gap, at[1]), "strong", theme.ink,
+                 "midright" if left else "midleft", halo=theme.paper)
 
-    def _draw_plans(self, target, reading) -> None:
-        """What the pilot put on the chart: bearing lines, the route and the mark."""
+    def _answers(self, reading) -> list:
+        """The reports made by the moment shown, each with the place it named."""
+        return [find for find in self.sim.finds if find.point is not None and find.time <= reading.time + 1e-6]
+
+    def _draw_plans(self, target, reading, place) -> None:
+        """What the pilot put on the chart: bearing lines, the route, the mark and the reports.
+
+        ``place`` turns metres into pixels; in the block view lines are laid over the relief.
+        """
         theme, pen, size = self.theme, self.pen, self.sim.config.world.size
+        window = self.rect.inflate(4, 4)
+
+        def line(a, b):
+            """Pixels along the line from a to b, which has to stay on the field."""
+            if not self.oblique:
+                ends = window.clipline(*(p.tolist() for p in place(np.array([a, b]))))
+                return [list(end) for end in ends] if ends else []
+            return place(np.linspace(a, b, 40)).tolist()
         for origin, angle in self.bearings:
-            far = np.asarray(origin) + 1.5 * size * np.array([math.cos(angle), math.sin(angle)])
-            ends = self.rect.inflate(4, 4).clipline(*(p.tolist() for p in self.to_screen([origin, far])))
-            if ends:
-                stroke(target, theme.paper, *ends, 3.4 * pen.scale)
-                dashes(target, theme.jam, ends, 9 * pen.scale, 5 * pen.scale, 1.5 * pen.scale)
-            pen.disc(target, self.to_screen(origin), pen.px(3), theme.jam, theme.paper)
+            way = np.array([math.cos(angle), math.sin(angle)])
+            with np.errstate(divide="ignore"):     # as far as the edge of the field
+                reach = np.where(way > 0, (size - origin) / way, np.where(way < 0, -origin / way, np.inf)).min()
+            points = line(np.asarray(origin), origin + max(float(reach), 0.0) * way)
+            if len(points) > 1:
+                for a, b in itertools.pairwise(points):
+                    stroke(target, theme.paper, a, b, 3.4 * pen.scale)
+                dashes(target, theme.jam, points, 9 * pen.scale, 5 * pen.scale, 1.5 * pen.scale)
+            pen.disc(target, place(np.asarray(origin)), pen.px(3), theme.jam, theme.paper)
         if self.route:
-            points = self.to_screen(np.vstack([reading.estimate, *self.route])).tolist()
-            dashes(target, theme.nav, points, 8 * pen.scale, 6 * pen.scale, 1.8 * pen.scale)
-            for point in points[1:]:
-                symbols.waypoint(pen, target, point, theme.nav, theme.paper)
-        if self.mark is not None:
-            at = self.to_screen(self.mark)
-            if not self.blind and self.sim.guess is not None:       # the answer, and how far off it was
-                foot = self.to_screen(self.sim.jammer)
-                stroke(target, theme.paper, at, foot, 5 * pen.scale)
-                stroke(target, theme.ink, at, foot, 1.8 * pen.scale)
-                if math.dist(at, foot) > pen.px(80):
-                    pen.text(target, say_distance(self.sim.guess_error, self.unit), (at + foot) / 2, "strong", theme.ink,
-                             "center", halo=theme.paper)
+            stops = np.vstack([reading.estimate, *self.route])
+            points = [p for a, b in itertools.pairwise(stops) for p in line(a, b)]
+            if len(points) > 1:
+                dashes(target, theme.nav, points, 8 * pen.scale, 6 * pen.scale, 1.8 * pen.scale)
+            for stop in self.route:
+                symbols.waypoint(pen, target, place(np.asarray(stop)), theme.nav, theme.paper)
+        for find in self._answers(reading):         # how far off each report was
+            at, foot = place(find.point), place(reading.jammers[find.index])
+            points = line(find.point, reading.jammers[find.index])
+            for color, width in ((theme.paper, 5.0), (theme.ink, 1.8)):
+                for a, b in itertools.pairwise(points):
+                    stroke(target, color, a, b, width * pen.scale)
+            if math.dist(at, foot) > pen.px(80):
+                pen.text(target, say_distance(find.error, self.unit), (at + foot) / 2, "strong", theme.ink, "center",
+                         halo=theme.paper)
             symbols.mark(pen, target, at, theme.nav, theme.paper)
+        if self.mark is not None:
+            symbols.mark(pen, target, place(np.asarray(self.mark)), theme.nav, theme.paper)
 
     def _draw_symbols(self, target, reading) -> None:
         theme, pen = self.theme, self.pen
@@ -525,8 +574,9 @@ class Chart:
         symbols.bearing_lobe(target, at, reading.bearing, reading.bearing_spread,
                              pen.px(20), pen.px(62), theme.jam, theme.land[2])
         symbols.rose(pen, target, at, theme.nav, theme.land[2])     # its figures stay readable over the lobe
-        if self.jammer_visible(reading):
-            symbols.jammer(pen, target, self.to_screen(self.sim.jammer), theme.jam, theme.paper)
+        for k in self.visible_jammers(reading):
+            symbols.jammer(pen, target, self.to_screen(reading.jammers[k]), theme.jam, theme.paper,
+                           sending=bool(reading.active[k]))
         heading = math.atan2(reading.velocity[1], reading.velocity[0]) if reading.velocity.any() else math.pi / 2
         if np.linalg.norm(at - believed) > pen.px(12):
             dashes(target, theme.nav, [at.tolist(), believed.tolist()], 3, 4, 1.4)
@@ -541,11 +591,13 @@ class Chart:
             r = world.drone_radius
             left, top = self.to_screen([x - r, y + h + r])
             pygame.draw.rect(target, color, (left, top, (w + 2 * r) * scale, (h + 2 * r) * scale), 1)
-        drone, jammer = self.to_screen([reading.position, self.sim.jammer]).tolist()
+        drone = self.to_screen(reading.position).tolist()
         pygame.gfxdraw.aacircle(target, *map(round, drone), max(2, round(world.drone_radius * scale)), color)
-        if self.jammer_visible(reading):
-            pygame.gfxdraw.aacircle(target, *map(round, jammer), max(2, round(world.capture_radius * scale)), color)
-            dashes(target, color, [drone, jammer], 2, 5, 1.0)
+        for k in self.visible_jammers(reading):
+            if reading.active[k]:
+                jammer = self.to_screen(reading.jammers[k]).tolist()
+                pygame.gfxdraw.aacircle(target, *map(round, jammer), max(2, round(world.capture_radius * scale)), color)
+                dashes(target, color, [drone, jammer], 2, 5, 1.0)
 
     # -- weather ----------------------------------------------------------------------
     def _draw_weather(self, target, reading, clock) -> None:
@@ -704,8 +756,9 @@ class Chart:
         grab = self.pen.px(16) / self.pixels_per_metre
         if np.linalg.norm(point - reading.position) < grab:
             lines += ["Drone", f"Off its own estimate by {say_distance(reading.fix_error, self.unit)}"]
-        elif self.jammer_visible(reading) and np.linalg.norm(point - sim.jammer) < grab:
-            lines += ["Jammer", f"{sim.config.radio.jammer_eirp_dbm:.0f} dBm, {sim.config.radio.jammer_kind}"]
+        elif near := [k for k in self.visible_jammers(reading) if np.linalg.norm(point - reading.jammers[k]) < grab]:
+            lines += ["Jammer", f"{sim.config.radio.jammer_eirp_dbm:.0f} dBm, {sim.config.radio.jammer_kind}"
+                      if reading.active[near[0]] else "Dealt with, no longer sending"]
         elif len(reading.obstacles) and distance_to_rects(point, reading.obstacles).min() == 0:
             _, _, w, h = reading.obstacles[int(np.argmin(distance_to_rects(point, reading.obstacles)))]
             lines += ["Obstacle", f"{format_distance(w, self.unit)} by {format_distance(h, self.unit)} {self.unit}"]

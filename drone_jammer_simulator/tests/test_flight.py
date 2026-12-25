@@ -4,7 +4,8 @@ import zipfile
 import numpy as np
 import pytest
 
-from drone_jammer import DroneJammerEnv, Flight, FlightError, Simulation
+from drone_jammer import Config, DroneJammerEnv, Flight, FlightError, Simulation
+from drone_jammer.geometry import distance_to_rects
 from drone_jammer.simulation import CAPTURED, FLYING, REPORTED
 
 
@@ -111,18 +112,79 @@ def test_the_drone_flies_to_a_point_around_an_obstacle():
 
 
 def test_hunt_score():
-    sim = Simulation(seed=3)
-    assert sim.hunt_score() == 0
-    sim.report(sim.jammer)
-    assert sim.hunt_score() == pytest.approx(100) and sim.status == REPORTED
-    sim.guess = sim.jammer + [40.0, 0.0]
-    assert sim.hunt_score() == pytest.approx(50)
-    sim.time = sim.config.world.mission_time_limit
-    assert sim.hunt_score() == pytest.approx(25)
-    sim.report((0, 0))                              # too late to change one's mind
-    assert sim.guess_error == pytest.approx(40)
-    sim.guess, sim.status = None, CAPTURED
-    assert sim.guess_error == 0
+    def scored(error, spent=0.0):
+        sim = Simulation(seed=3)
+        sim.time = spent * sim.config.world.mission_time_limit
+        sim.report(sim.jammer + [error, 0.0])
+        assert sim.status == REPORTED and sim.guess_error == pytest.approx(error)
+        sim.report((0, 0))                          # too late to change one's mind
+        assert len(sim.finds) == 1
+        return sim.hunt_score()
+    assert Simulation(seed=3).hunt_score() == 0
+    # The drone starts 250 m or more from the jammer, so nothing is taken off for coming close.
+    assert scored(0) == pytest.approx(100) and scored(80) == pytest.approx(50) and scored(80, 1.0) == pytest.approx(25)
+
+
+def test_two_jammers_are_two_reports_or_visits():
+    config = Config()
+    config.world.jammers = 2
+    sim = Simulation(config, seed=3)
+    assert sim.jammers.shape == (2, 2) and np.linalg.norm(sim.jammers[0] - sim.jammers[1]) > 250
+    loud = sim.jammer_dbm
+    sim.report(sim.jammers[1] + [0.0, 20.0])
+    assert sim.status == FLYING and sim.event == "found" and sim.active.tolist() == [True, False]
+    sim._sense(0.0, np.zeros(2))
+    assert sim.jammer_dbm < loud and np.array_equal(sim.jammer, sim.jammers[0])
+    sim.position = sim.jammers[0] + [12.0, 0.0]
+    sim.advance(0.1, np.pi)
+    sim.advance(0.1, np.pi)
+    assert sim.status == REPORTED and [f.error for f in sim.finds] == [pytest.approx(20), 0.0]
+    assert sim.hunt_score() == pytest.approx(50 * 0.5 ** 0.25 + 50 * 0.525, abs=0.5)        # flown to: about half
+
+
+def test_finding_the_first_of_two_does_not_shake_the_score():
+    config = Config()
+    config.world.jammers = 2
+    sim = Simulation(config, seed=6)
+    total, before = 0.0, sim.score()
+    jumps = []
+    while sim.status == FLYING:
+        event = sim.advance(0.1, sim.autopilot_heading())
+        gained, before = sim.score() - before, sim.score()
+        total += gained
+        if event == "found":
+            jumps.append(gained)
+    assert sim.status == CAPTURED and total == pytest.approx(sim.score())
+    assert jumps == [pytest.approx(50, abs=0.5)]        # half the prize for half the jammers
+
+
+def test_a_jammer_on_the_move(tmp_path):
+    config = Config()
+    config.world.jammer_speed = 4.0
+    sim = Simulation(config, seed=5)
+    start, readings = sim.jammer.copy(), [sim.reading()]
+    for _ in range(300):
+        before = sim.jammer.copy()
+        sim.advance(0.1, None)
+        readings.append(sim.reading())
+        assert np.linalg.norm(sim.jammer - before) < 0.41
+        assert np.all((sim.jammer > 0) & (sim.jammer < 1000)) and distance_to_rects(sim.jammer, sim.obstacles).min() > 20
+    assert np.linalg.norm(sim.jammer - start) > 20
+    flight = Flight.load(Flight.of(sim, readings, "You").save(tmp_path / "moving"))
+    assert np.allclose(flight.readings[150].jammers, readings[150].jammers)
+    assert flight.same_map(Simulation(config, seed=5)) and not flight.same_map(Simulation(seed=5))
+
+
+def test_flights_saved_by_the_first_version_still_open(tmp_path):
+    def back_then(parts, about):
+        about.update(version=1, guess=[1.0, 2.0])
+        del about["finds"], about["found_on_the_way"]
+        parts["jammer"] = parts.pop("jammers")[0, 0]
+        parts.pop("active")
+    new = flown(hunt=True)
+    old = Flight.load(damaged(new.save(tmp_path / "new"), tmp_path / "old.flight", back_then))
+    assert np.array_equal(old.sim.jammers, new.sim.jammers) and not old.sim.active.any()
+    assert old.sim.finds[0].point.tolist() == [1, 2] and old.sim.guess_error > 100
 
 
 def test_half_throttle_is_half_speed():
@@ -134,3 +196,75 @@ def test_half_throttle_is_half_speed():
         sim.advance(0.1, 0.0, throttle)
         return sim.position[0] - 500
     assert moved(0.5) == pytest.approx(moved(1.0) / 2, abs=0.05)
+
+
+def test_no_damage_gets_past_the_loader(tmp_path):
+    good = flown(seconds=2).save(tmp_path / "good").read_bytes()
+    rng = np.random.default_rng(0)
+    for _ in range(300):
+        bad = bytearray(good)
+        for at in rng.integers(0, len(bad), rng.integers(1, 4)):
+            bad[at] = rng.integers(256)
+        if rng.random() < 0.2:
+            bad = bad[:rng.integers(len(bad))]
+        (tmp_path / "bad.flight").write_bytes(bad)
+        try:
+            Flight.load(tmp_path / "bad.flight")        # some damage does no harm
+        except FlightError:
+            pass
+
+
+@pytest.mark.parametrize("change", [
+    lambda about: about["config"]["world"].update(size=0),
+    lambda about: about["config"]["world"].update(size=float("inf")),
+    lambda about: about["config"]["world"].update(max_obstacles=10 ** 9),
+    lambda about: about["config"]["world"].update(jammers=2.5),
+    lambda about: about["config"]["radio"].update(symbol_rate=1e-6),
+    lambda about: about["config"]["radio"].update(bits_per_coordinate=10 ** 9),
+    lambda about: about["config"]["radio"].update(gps_freq=0),
+    lambda about: about["config"]["radio"].update(jammer_kind="laser"),
+    lambda about: about["config"]["rewards"].update(step=float("nan")),
+    lambda about: about.update(frame_seed=-1),
+    lambda about: about.update(collisions=float("inf")),
+    lambda about: about.update(finds=[[0, 1.0, float("nan"), [1.0, 2.0], 5.0]]),
+    lambda about: about.update(finds=[[7, 1.0, 3.0, None, 5.0]]),
+])
+def test_absurd_settings_are_refused(tmp_path, change):
+    good = flown(seconds=1).save(tmp_path / "good")
+    with pytest.raises(FlightError):
+        Flight.load(damaged(good, tmp_path / "bad.flight", lambda parts, about: change(about)))
+
+
+def test_a_flight_from_the_first_version_still_opens(tmp_path):
+    flight = flown(hunt=True)
+
+    def as_it_was(parts, about):
+        about.update(version=1, guess=about.pop("finds")[0][3])
+        del about["found_on_the_way"]
+        parts["jammer"] = parts.pop("jammers")[0, 0]
+        del parts["active"]
+    old = Flight.load(damaged(flight.save(tmp_path / "new"), tmp_path / "old.flight", as_it_was))
+    assert old.outcome == REPORTED and old.sim.guess_error == pytest.approx(50) and not old.sim.active.any()
+    assert old.readings[0].active.all() and old.same_map(flight.sim)
+    assert 0 < old.score <= flight.score + 1e-6         # the same report; how close it flew is read from the track
+
+
+def test_coming_close_costs_a_hunter_points():
+    def scored(closest):
+        sim = Simulation(seed=3)
+        sim._closest[:] = closest
+        sim.report(sim.jammer)
+        return sim.hunt_score()
+    assert scored(250) == pytest.approx(100) and scored(100) == pytest.approx(75) and scored(0) == pytest.approx(50)
+
+
+def test_a_late_report_counts_when_the_battery_is_empty():
+    sim = Simulation(seed=3)
+    sim.report(sim.jammer, late=True)                   # while flying it is a report like any other
+    assert sim.status == REPORTED
+    sim = Simulation(seed=3)
+    sim.status = "battery empty"
+    sim.report(sim.jammer + [30.0, 0.0])
+    assert sim.status == "battery empty" and not sim.finds
+    sim.report(sim.jammer + [30.0, 0.0], late=True)
+    assert sim.status == REPORTED and sim.guess_error == pytest.approx(30)
