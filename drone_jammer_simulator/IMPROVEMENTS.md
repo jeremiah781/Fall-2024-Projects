@@ -166,6 +166,6 @@ The main problem was not the looks. **The jammer had no effect on anything you c
 - Rain and fog weaken the jammer by up to 6 dB together. The original script did this too and it makes a better game, but over a kilometre the real effect at this frequency is close to nothing.
 - Numbers in the tables were measured on a four-core machine without a graphics card. Frame times on yours will differ.
 | 102 | **Training on several cores.** `examples/train.py --cores 4` flies the practice missions in four processes and gives the same agent, bit for bit, as one core. With the radio picture left out of practice, the usual run takes a quarter of a minute where it took 39 s, and 5 s on four cores. |
-| 103 | **An agent that hunts by radio alone.** `examples/hunt_by_radio.py` is told nothing but what the radio hears and works out where the jammer is from how loud it gets. |
+| 103 | **An agent that hunts by radio alone.** `examples/hunt_by_radio.py` is never told where the jammer is. It learns in 20 seconds to fly by the drone's direction finder, which `direction_finder=True` puts in the observation, and then finds 197 of 200 jammers it has never seen. A first version that went by loudness alone found 46. |
 | 104 | **Tests that run themselves.** Every push runs Ruff and all the tests on GitHub, on Linux, Windows and macOS with three versions of Python. |
 | 105 | **A double-click app.** The same runs build the window as an app for the three systems, so nobody has to install Python to try it. |

@@ -23,6 +23,7 @@ from .simulation import FLYING, NO_TIME, Simulation
 # Up, down, left, right, then the diagonals: the numbering of the original script.
 _DIRECTIONS = ((0, 1), (0, -1), (-1, 0), (1, 0), (1, 1), (-1, 1), (1, -1), (-1, -1))
 LOOK_AHEAD = 100.0          # m
+UNSURE = math.radians(60)   # a bearing with this spread or more counts as not sure at all
 HEADINGS = tuple(math.atan2(y, x) for x, y in _DIRECTIONS)
 
 
@@ -43,6 +44,11 @@ class DroneJammerEnv(gym.Env):
     takes a third of the time.  With several jammers, the one in the observation
     is the closest that is still sending.
 
+    ``direction_finder=True`` appends what the drone's direction-finding antenna
+    measures: the cosine and sine of the bearing to the loudest jammer, and how sure
+    it is, from 1 (no spread) down to 0 (a spread of 60° or more).  The bearing is
+    noisy where the signal is weak and thrown off by walls; it is never the truth.
+
     **Episode end** ``terminated`` when every jammer is reached or the battery is
     empty, ``truncated`` when the mission clock runs out (300 s, 3000 steps) or
     after ``max_episode_steps``, if you set it.
@@ -62,6 +68,7 @@ class DroneJammerEnv(gym.Env):
                  max_episode_steps: int | None = None, reveal_state: bool = True,
                  jammer_kind: str | None = None, jammers: int | None = None,
                  jammer_speed: float | None = None, spectrogram: bool = True, preset: str | None = None,
+                 direction_finder: bool = False,
                  log_path: str = "training_log.csv", config: Config | None = None):
         if render_mode not in (None, *self.metadata["render_modes"]):
             raise ValueError(f"render_mode must be None, 'human' or 'rgb_array', not {render_mode!r}")
@@ -96,6 +103,7 @@ class DroneJammerEnv(gym.Env):
         if jammer_speed is not None:
             config.world.jammer_speed = float(jammer_speed)
         self.spectrogram = spectrogram
+        self.direction_finder = direction_finder
         self.render_mode = render_mode
         self.reveal_state = reveal_state
         self.max_episode_steps = max_episode_steps
@@ -113,6 +121,8 @@ class DroneJammerEnv(gym.Env):
         cells = bins * OBS_FRAMES if spectrogram else 0
         low = np.concatenate([np.full(cells, -4.0), np.zeros(4), -np.ones(2), np.zeros(10)])
         high = np.concatenate([np.full(cells, 4.0), np.ones(16)])
+        if direction_finder:
+            low, high = np.append(low, [-1.0, -1.0, 0.0]), np.append(high, np.ones(3))
         self.action_space = spaces.Discrete(len(HEADINGS))
         self.observation_space = spaces.Box(np.tile(low, frame_stack).astype(np.float32),
                                             np.tile(high, frame_stack).astype(np.float32))
@@ -236,10 +246,13 @@ class DroneJammerEnv(gym.Env):
         radio_part = observation_spectrogram(sim.link, frame.signal).ravel() if frame else []
         drone = sim.position if self.reveal_state else reading.estimate
         jammer = sim.jammer if self.reveal_state else np.zeros(2)
+        finder = []
+        if self.direction_finder:
+            finder = [math.cos(reading.bearing), math.sin(reading.bearing), max(1 - reading.bearing_spread / UNSURE, 0)]
         vector = np.concatenate([
             radio_part, np.clip(drone / size, 0, 1), np.clip(jammer / size, 0, 1),
             np.clip(sim.velocity / max(self.config.world.speed, 1e-9), -1, 1),
-            [sim.energy / 100, self._time_left()], sim.free_space(HEADINGS, LOOK_AHEAD) / LOOK_AHEAD,
+            [sim.energy / 100, self._time_left()], sim.free_space(HEADINGS, LOOK_AHEAD) / LOOK_AHEAD, finder,
         ]).astype(np.float32)
         if not self._frames:                # the first frame fills the whole stack
             self._frames.extend([vector] * self._frames.maxlen)

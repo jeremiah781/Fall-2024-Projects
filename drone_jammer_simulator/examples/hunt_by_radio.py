@@ -1,239 +1,222 @@
 """Find the jammer by radio alone, then watch the hunt.
 
-    python examples/hunt_by_radio.py                  practise, try it on new missions, then open the window
+    python examples/hunt_by_radio.py                  practise for 20 seconds, try it on new missions, open the window
     python examples/hunt_by_radio.py --watch          open the window on the hunter trained last
     python examples/hunt_by_radio.py --mission 48213  let it fly this mission and save the flight
     python examples/hunt_by_radio.py --cores 4        practise and try in four processes at once
-    python examples/hunt_by_radio.py --no-battery     try it with nothing but the mission clock to stop it
+    python examples/hunt_by_radio.py --elsewhere      try the hunter trained last where it never practised
 
 With ``reveal_state=False`` an observation does not say where the jammer is, and
 the drone's position in it is the drone's own estimate, which drifts once the
-jammer drowns GPS.  What is left is the radio picture, and this hunter takes one
-thing from it: how loud the jammer is.
+jammer drowns GPS.  What is left is what the drone's instruments measure.  This
+hunter flies with ``direction_finder=True``, which adds the instrument the
+autopilot flies by in the window: an antenna that measures the bearing of the
+jammer and says how sure it is.  Six readings in ten are within 5 degrees of the
+truth; one in twenty, where the signal is weak or a wall is in the way, is more
+than 20 off.
 
-How it works.  Loudness falls with distance, so a reading draws a ring around the
-drone on which the jammer may lie, and readings from several places narrow that
-down.  The hunter keeps a score for every place on a grid: how well a jammer there
-would explain all that was heard.  It flies to the best place and changes its mind
-only when another has become clearly better.
+How it works.  A small network looks at eleven numbers: the cosine and sine of
+the measured bearing, how sure the antenna is, and how much room there is along
+each of the eight headings.  It gives every heading a probability, and the hunter
+flies the likeliest.  It keeps nothing in mind from one step to the next.
 
-What is learned.  Six numbers, in thirty practice flights that take ten seconds:
-how loud the jammer is at a given distance, how fast that falls, by how much and
-for how long a reading can be off, and how near the start a jammer can be.  The
-reward teaches them.  It says how many metres closer each step brought the drone,
-so a flight steered by the reward ends on the jammer, and adding the metres up
-backwards from there gives the distance at every reading.  After practice the
-hunter never sees a reward, nor anything else that tells where the jammer is.
+What is learned.  The whole network, starting from noise, by REINFORCE as in
+``train.py``: a thousand practice flights of six seconds each, and after every
+ten of them the headings that went better than usual are made more likely.  The
+reward says what went well: it pays for each metre closer to the jammer.  It is
+for practice only.  When the hunter acts it is given the observation and nothing
+else.
 
-What is not learned.  The tracker, the steering rule and the settings below are
-written by hand.  A learned policy did not work: the network of ``train.py``,
-taught the same way for two minutes but fed the slope of the loudness along its
-path instead of the jammer's position, found none of 40 jammers, and one of 40
-with a longer memory and more foresight.
+What is not learned.  Which numbers to look at, and the antenna itself.
 
-Where it fails.  Loudness is a poor compass.  Ground and buildings put a reading
-off by 4 dB or so for a hundred metres at a time, and halving the distance adds
-only 7 dB.  So far from the jammer the hunter knows roughly how far away it is
-but hardly on which side, tries one, and often has to turn back.  The battery
-lasts 1,000 m and seldom forgives that: with it the hunter finds about one jammer
-in four, without it nine in ten, though in two minutes where the agent of
-``train.py``, which is told where the jammer is, takes 22 seconds.  Behind a
-building the jammer sounds further away than it is.  Within some 250 m of it the
-drone's own position drifts by a metre or more a second, so the last metres can
-take several passes.  The six numbers belong to the jammer they were learned on.
-A jammer that sends a tone is not heard at all: the tone sits on the telemetry
-carrier, in the part of the picture left out here.  Several jammers, moving
-jammers and the other presets have not been tried.
+How good it is.  Of 200 missions it has never seen, with the usual battery and
+clock, it finds 197, half of them within 22 s.  The agent of ``train.py``, which
+is told where the jammer is, finds 183.  Where it never practised it does as
+well: 50 of 50 with the Challenging preset, 50 of 50 jammers that send a tone, 50
+of 50 that send noise, and both of two jammers in 49 of 50.  What it has learned
+is little more than to fly the heading nearest the bearing.  That rule, written
+by hand, found 996 of another 1,000 jammers and the hunter 994.
+
+Where it fails.  At a wall that stands squarely between the drone and the jammer.
+The bearing points through the wall, so the hunter slides along it to the spot in
+front of the jammer and wavers there until the battery or the clock runs out.  It
+cannot notice that it is getting nowhere, because it remembers nothing; the
+autopilot does notice, and goes round.  The three missions of the 200 that it
+loses end like this: 10107, 10164 and 10189.  The restless bearing shakes it
+loose from most walls: flown on the true bearing instead, the same hunter lost
+13.  Something to remember by is what to try next: ``frame_stack``, or the
+headway of the last seconds as one more number, and practice flights long enough
+to meet a wall.
+
+What was tried.  The first version of this file had no antenna and went by how
+loud the jammer is: a tracker written by hand scored every place on a grid by how
+well a jammer there would explain what was heard.  It found 46 of the same 200
+jammers, because loudness is a poor compass and the battery does not forgive a
+wrong first guess.  With the antenna the bearing does nearly all the work, and
+the drone's other instruments add nothing that these trials can show.  A hunter
+that is also given the drone's own position found 997 of the 1,000 jammers; one
+that is also given the loudness found 398 of 400 others where this one found 399,
+at three times the cost of a step; one that looks at the bearing alone found 397.
 """
 from __future__ import annotations
 
 import argparse
 import functools
 import multiprocessing
-from dataclasses import asdict, dataclass
+import time
 from pathlib import Path
 
 import numpy as np
 
-from drone_jammer import Config, DroneJammerEnv
-from drone_jammer.env import HEADINGS
+from drone_jammer import DroneJammerEnv
 
 HERE = Path(__file__).resolve().parent
-STATE = 16          # the last 16 numbers of an observation, see the docstring of DroneJammerEnv
-COMPASS = np.column_stack([np.cos(HEADINGS), np.sin(HEADINGS)])     # where each of the 8 actions points
-CELLS = 100         # places along each side of the tracker's grid
-DROWNED = 0.25      # of the field: nearer the jammer than this GPS is lost, and the drone's own position drifts
-FORGET = 0.99       # share of a score that is left a step later, once the position drifts
-DOUBT = 2.0         # how much better another place must explain things before the hunter turns to it
-CHECK = 15          # steps between two looks at the reward in a practice flight
+STATE = 19          # the last 19 numbers of an observation: the 16 of DroneJammerEnv, then the direction finder's 3
+PRACTICE = 60       # steps of a practice mission: its first six seconds
+FEATURES, HIDDEN, ACTIONS = 12, 32, 8
+# Worlds the hunter never practises in, and what makes each one.
+ELSEWHERE = {"the Challenging preset": {"preset": "Challenging"}, "a jammer that sends a tone": {"jammer_kind": "tone"},
+             "a jammer that sends noise": {"jammer_kind": "noise"}, "two jammers": {"jammers": 2}}
 
 
-def loudness(observation: np.ndarray) -> float:
-    """How strong the jammer is, in dB, from the radio picture.
-
-    The lowest fifth of the picture is left out, because the drone's own telemetry
-    is there.  Eight units of the picture are 100 dB, hence the 1.25.
-    """
-    picture = observation[:-STATE].astype(float)
-    return float(10 * np.log10(np.mean(10 ** (1.25 * picture[len(picture) // 5:]))))
+def features(observation: np.ndarray) -> np.ndarray:
+    """What the hunter looks at: the measured bearing, how sure it is, and how much room each heading has."""
+    state = observation[-STATE:]
+    return np.concatenate([state[16:19], state[8:16], [1.0]])
 
 
-def steer(way: np.ndarray, free: np.ndarray, heading: int) -> int:
-    """The action that leads ``way``, but not into a wall within 50 m, and rather straight on than zigzag."""
-    return int(np.argmax(COMPASS @ way - 2 * np.clip(1 - 2 * free, 0, 1) + 0.3 * COMPASS @ COMPASS[heading]))
+class Policy:
+    """A network with one hidden layer that gives each heading a probability.  The same as in ``train.py``."""
 
+    def __init__(self, seed: int = 0):
+        rng = np.random.default_rng(seed)
+        self.weights = [rng.normal(0, 0.3, (HIDDEN, FEATURES)), rng.normal(0, 0.01, (ACTIONS, HIDDEN))]
+        self._mean = [np.zeros_like(w) for w in self.weights]       # for the Adam optimiser
+        self._square = [np.zeros_like(w) for w in self.weights]
+        self._updates = 0
 
-@dataclass
-class Ear:
-    """What practice teaches.  Distances are in field lengths, as in an observation."""
+    def probabilities(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        hidden = np.tanh(x @ self.weights[0].T)
+        score = hidden @ self.weights[1].T
+        score = np.exp(score - score.max(axis=-1, keepdims=True))
+        return score / score.sum(axis=-1, keepdims=True), hidden
 
-    level: float        # dB heard one field length from the jammer
-    fall: float         # dB lost for every tenfold of distance
-    slow: float         # dB by which readings stay off for a while: ground and buildings
-    quick: float        # dB by which a reading differs from the next: flutter
-    keep: float         # share of the slow error that is still there a step later
-    nearest: float      # the jammer was never closer to the start than this
+    def best(self, observation: np.ndarray) -> int:
+        """The heading to fly now.  All it is given is the observation."""
+        return int(np.argmax(self.probabilities(features(observation))[0]))
+
+    def learn(self, x, actions, advantages, rate: float = 0.02, curiosity: float = 0.01) -> None:
+        """One step uphill on: log-probability of each action, times how good it was."""
+        p, hidden = self.probabilities(x)
+        push = -p * advantages[:, None]
+        push[np.arange(len(actions)), actions] += advantages
+        # A little pressure to keep trying things.
+        push -= curiosity * p * (np.log(p + 1e-9) - (p * np.log(p + 1e-9)).sum(axis=1, keepdims=True))
+        back = (push @ self.weights[1]) * (1 - hidden ** 2)
+        self._updates += 1
+        for k, slope in enumerate((back.T @ x / len(x), push.T @ hidden / len(x))):
+            self._mean[k] += 0.1 * (slope - self._mean[k])
+            self._square[k] += 0.001 * (slope ** 2 - self._square[k])
+            mean = self._mean[k] / (1 - 0.9 ** self._updates)
+            square = self._square[k] / (1 - 0.999 ** self._updates)
+            self.weights[k] += rate * mean / (np.sqrt(square) + 1e-8)
 
     def save(self, path: Path) -> None:
         with open(path, "wb") as file:      # an open file, or NumPy would add ".npz" to the name
-            np.savez(file, **asdict(self))
+            np.savez(file, *self.weights)
 
     @classmethod
-    def load(cls, path: Path) -> Ear:
+    def load(cls, path: Path) -> Policy:
+        policy = cls()
         with np.load(path) as stored:
-            return cls(**{name: float(stored[name]) for name in stored.files})
-
-
-class Tracker:
-    """Where the jammer may be: a score for every place on a grid, higher where it explains what was heard."""
-
-    def __init__(self, ear: Ear, start: np.ndarray):
-        middle = (np.arange(CELLS) + 0.5) / CELLS
-        self.places = np.stack(np.meshgrid(middle, middle), axis=-1).reshape(-1, 2)
-        self.ear = ear
-        self.score = np.where(np.linalg.norm(self.places - start, axis=1) < ear.nearest, -np.inf, 0.0)
-        self.off = np.zeros(len(self.places))       # the slow error each place has to assume by now
-        self.unsure = ear.slow ** 2                 # how little is known of it: the same for every place
-        self.loud = ear.level - ear.fall * np.log10(DROWNED)
-        self.choice = None
-
-    def hear(self, place: np.ndarray, level: float) -> None:
-        """Score every place against one reading taken at ``place``.
-
-        A jammer at some place ought to sound a certain level here.  What it does not
-        explain is partly the slow error that place has been assuming all along; only
-        the rest, the surprise, counts against it.  This is a Kalman filter per place.
-        """
-        ear = self.ear
-        distance = np.maximum(np.linalg.norm(self.places - place, axis=1), 0.5 / CELLS)
-        surprise = level - (ear.level - ear.fall * np.log10(distance)) - self.off
-        spread = self.unsure + ear.quick ** 2
-        self.score = (FORGET if level > self.loud else 1.0) * self.score - surprise ** 2 / (2 * spread)
-        share = self.unsure / spread
-        self.off = ear.keep * (self.off + share * surprise)
-        self.unsure = ear.keep ** 2 * (1 - share) * self.unsure + (1 - ear.keep ** 2) * ear.slow ** 2
-
-    def guess(self) -> np.ndarray:
-        """The best place, unless the one chosen before is still nearly as good."""
-        if self.choice is None or self.score[self.choice] < self.score.max() - DOUBT:
-            self.choice = int(np.argmax(self.score))
-        return self.places[self.choice]
-
-
-class Hunter:
-    """The agent for one mission.  All it is ever given is the observation."""
-
-    def __init__(self, ear: Ear):
-        self.ear, self.tracker, self.heading = ear, None, 0
-
-    def best(self, observation: np.ndarray) -> int:
-        """The action to take now.  It remembers what it heard before, so call it once per step."""
-        state = observation[-STATE:].astype(float)
-        if self.tracker is None:
-            self.tracker = Tracker(self.ear, state[:2])
-        self.tracker.hear(state[:2], loudness(observation))
-        way = self.tracker.guess() - state[:2]
-        self.heading = steer(way / (np.linalg.norm(way) + 1e-6), state[8:], self.heading)
-        return self.heading
+            policy.weights = [stored[name] for name in stored.files]
+        if [w.shape for w in policy.weights] != [(HIDDEN, FEATURES), (ACTIONS, HIDDEN)]:
+            raise SystemExit(f"{path} holds a hunter of an earlier kind. Train a new one: python examples/hunt_by_radio.py")
+        return policy
 
 
 @functools.cache
-def world(battery: bool, radio: bool) -> DroneJammerEnv:
-    """The environment with the jammer's position left out.  Every process makes its own, once.
+def world(place: str | None = None, steps: int | None = None) -> DroneJammerEnv:
+    """The environment with the jammer's position left out and the direction finder in.  Every process makes its own, once.
 
-    Without ``battery`` only the mission clock ends a flight.  Without ``radio`` there is
-    no picture in the observation, which is three times as fast for flying at random.
+    ``place`` is one of ELSEWHERE, or None for the usual world.  The radio picture
+    is left out: the hunter does not look at it, and a step takes a third of the time.
     """
-    config = Config()
-    config.world.use_energy = battery
-    return DroneJammerEnv(reveal_state=False, spectrogram=radio, config=config)
+    return DroneJammerEnv(reveal_state=False, spectrogram=False, direction_finder=True, max_episode_steps=steps,
+                          **ELSEWHERE.get(place, {}))
 
 
-def practise(seed: int) -> tuple[np.ndarray, np.ndarray] | None:
-    """One practice flight steered by the reward.  Returns each level heard and the distance it was heard at.
+def fly(env, seed: int, choose):
+    """One mission.  Returns what was seen, done and earned at every step, and how it ended.
 
-    A step east and a step north: how much closer each brought the drone, which the
-    reward tells, gives the direction of the jammer for the steps that follow.
-    Returns None if the flight did not end on the jammer.
+    ``choose`` is given the observation and nothing else.
     """
-    env = world(True, True)
-    rewards, size = env.config.rewards, env.config.world.size
     observation, _ = env.reset(seed=seed)
-    heard, closer, way, heading, over = [], [], np.zeros(2), 0, False
+    seen, done, earned, over = [], [], [], False
     while not over:
-        look = len(heard) % CHECK
-        heard.append(loudness(observation))
-        heading = (3, 0)[look] if look < 2 else steer(way, observation[-8:], heading)
-        observation, reward, terminated, truncated, _ = env.step(heading)
-        closer.append((reward - rewards.step) / rewards.progress_per_metre)
-        if look == 1:
-            way = np.clip(closer[-2:], -3, 3)       # a collision costs as much as 10 m: not a direction
-            way /= np.linalg.norm(way) + 1e-6
+        seen.append(features(observation))
+        done.append(choose(observation))
+        observation, reward, terminated, truncated, info = env.step(done[-1])
+        earned.append(reward)
         over = terminated or truncated
-    if reward < rewards.captured:
-        return None
-    closer = np.array(closer[:-1])                  # the last step earned the prize, not metres
-    closer[closer < -5] -= rewards.collision / rewards.progress_per_metre
-    distance = env.config.world.capture_radius + np.cumsum(closer[::-1])[::-1]
-    return np.array(heard[:-1]), distance / size
+    return np.array(seen), np.array(done), np.array(earned), info
 
 
-def learn(flights: list) -> Ear:
-    """The numbers of the ear, from practice flights that ended on the jammer."""
-    levels, distance = (np.concatenate(part) for part in zip(*flights))
-    far = distance > 0.03                           # the last metres are not known well enough
-    fall, level = np.polyfit(-np.log10(distance[far]), levels[far], 1)
-    # What the curve leaves over is a slow error that lasts plus a quick one that does not.
-    # How alike two readings some steps apart are tells the two apart.
-    left = [heard - (level - fall * np.log10(away)) for heard, away in flights]
-    spread = float(np.mean(np.concatenate(left) ** 2))
+def practise(policy: Policy, seed: int, chances: np.ndarray, foresight: float):
+    """One practice mission, in whichever process is free.
 
-    def alike(steps: int) -> float:
-        return float(np.mean(np.concatenate([part[steps:] * part[:-steps] for part in left]))) / spread
-    keep = (alike(20) / alike(5)) ** (1 / 15)
-    lasting = min(alike(5) / keep ** 5, 1.0)
-    return Ear(float(level), float(fall), float(np.sqrt(lasting * spread)), float(np.sqrt((1 - lasting) * spread)),
-               float(keep), float(min(away[0] for _, away in flights)))
+    ``chances`` are the dice, thrown before the round began: a number from 0 to 1 for
+    every step.  So the mission goes the same way wherever it is flown.  Returns what
+    was seen and done and what each action led to; and for the progress line, which
+    the hunter is not shown, the metres gained and the seconds flown.
+    """
+    env, dice = world(steps=len(chances)), iter(chances)
 
-
-def fly(env, seed: int, choose) -> dict:
-    """One mission.  Returns how it ended, for the report: the hunter is not shown it."""
-    observation, _ = env.reset(seed=seed)
-    over = False
-    while not over:
-        observation, _, terminated, truncated, info = env.step(choose(observation))
-        over = terminated or truncated
-    return info
+    def explore(observation):
+        ladder = np.cumsum(policy.probabilities(features(observation))[0])
+        return int(np.searchsorted(ladder / ladder[-1], next(dice), side="right"))
+    x, actions, rewards, info = fly(env, seed, explore)
+    # In six seconds the hunter never reaches the jammer: all it learns from is getting closer.
+    value, returns = 0.0, np.empty(len(rewards))
+    for i in range(len(rewards) - 1, -1, -1):
+        value = returns[i] = rewards[i] + foresight * value
+    return x, actions, returns, env.sim.start_distance - info["distance"], info["time"]
 
 
-def trial(ear: Ear | None, seed: int, battery: bool = True) -> tuple[bool, float]:
-    """One mission, in whichever process is free: was the jammer found, and after how many seconds.
+def train(rounds: int, missions: int = 10, foresight: float = 0.9, seed: int = 0, cores: int = 1) -> Policy:
+    """Practise on the first six seconds of many missions: that is enough to learn from.
 
-    Without an ear the mission is flown at random.
+    ``foresight`` is the discount: at 0.9 an action answers for about the next ten steps.
+    ``cores`` processes share the missions of a round.  The hunter that comes out is the
+    same for any number of them, because all the dice are thrown here.
+    """
+    rng, policy = np.random.default_rng(seed), Policy(seed)
+    # Started afresh on every system, as Windows and macOS do, so that it works the same on all three.
+    pool = multiprocessing.get_context("spawn").Pool(cores) if cores > 1 else None
+    start = time.perf_counter()
+    try:
+        for k in range(rounds):
+            jobs = [(policy, int(rng.integers(2 ** 31)), rng.random(PRACTICE), foresight) for _ in range(missions)]
+            flown = pool.starmap(practise, jobs) if pool else [practise(*job) for job in jobs]
+            x, actions, returns, closer, seconds = zip(*flown)
+            x, actions, returns = np.concatenate(x), np.concatenate(actions), np.concatenate(returns)
+            policy.learn(x, actions, (returns - returns.mean()) / (returns.std() + 1e-6))
+            if (k + 1) % 10 == 0 or k == 0:
+                print(f"round {k + 1:3d} of {rounds}   nears the jammer at {sum(closer) / sum(seconds):5.1f} m/s   "
+                      f"{time.perf_counter() - start:4.0f} s")
+    finally:
+        if pool:
+            pool.terminate()
+    return policy
+
+
+def trial(policy: Policy | None, seed: int, place: str | None = None) -> tuple[bool, float]:
+    """One whole mission, in whichever process is free: was the jammer found, and after how many seconds.
+
+    Without a policy the mission is flown at random.
     """
     rng = np.random.default_rng(seed)
-    choose = Hunter(ear).best if ear else lambda _: int(rng.integers(len(COMPASS)))
-    info = fly(world(battery, ear is not None), seed, choose)
+    info = fly(world(place), seed, policy.best if policy else lambda _: int(rng.integers(ACTIONS)))[3]
     return info["mission"]["outcome"] == "captured", info["time"]
 
 
@@ -241,32 +224,26 @@ def share_out(work, jobs: list, cores: int) -> list:
     """Do every job, ``cores`` at a time.  The results come back in the order of the jobs."""
     if cores == 1:
         return [work(*job) for job in jobs]
-    # Started afresh on every system, as Windows and macOS do, so that it works the same on all three.
     with multiprocessing.get_context("spawn").Pool(cores) as pool:
         return pool.starmap(work, jobs)
 
 
-def train(flights: int = 30, cores: int = 1) -> Ear:
-    """Practise on the first missions there are; the trials use others."""
-    flown = [flight for flight in share_out(practise, [(seed,) for seed in range(flights)], cores) if flight]
-    ear = learn(flown)
-    print(f"{len(flown)} of {flights} practice flights ended on the jammer. From them: a tenth of the field away the "
-          f"jammer reads {ear.level + ear.fall:.0f} dB, and {ear.fall:.0f} dB less for every tenfold of distance; "
-          f"readings are off by {ear.slow:.1f} dB for a while and by {ear.quick:.1f} dB from one to the next.")
-    return ear
+def tally(policy: Policy | None, missions: int, cores: int, place: str | None = None) -> str:
+    """Fly missions that practice never used and say how many jammers were found."""
+    flown = share_out(trial, [(policy, 10_000 + k, place) for k in range(missions)], cores)
+    found = [seconds for captured, seconds in flown if captured]
+    return f"{len(found)} of {len(flown)}" + (f", half of them within {np.median(found):.0f} s" if found else "")
 
 
-def watch(ear: Ear, battery: bool) -> None:
+def watch(policy: Policy) -> None:
     """Missions in the window until it is closed."""
-    config = Config()
-    config.world.use_energy = battery
-    env = DroneJammerEnv(reveal_state=False, render_mode="human", config=config)
+    env = DroneJammerEnv(reveal_state=False, spectrogram=False, direction_finder=True, render_mode="human")
     seed = 1
     while True:
         observation, _ = env.reset(seed=seed)
-        hunter, over = Hunter(ear), False
+        over = False
         while not over:
-            observation, _, terminated, truncated, _ = env.step(hunter.best(observation))
+            observation, _, terminated, truncated, _ = env.step(policy.best(observation))
             over = terminated or truncated
             if env.window_closed:
                 env.close()
@@ -276,49 +253,49 @@ def watch(ear: Ear, battery: bool) -> None:
 
 def parse(arguments=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--rounds", type=int, default=100, help="of ten short missions each (default 100)")
     parser.add_argument("--missions", type=int, default=40, help="new missions to try the hunter on (default 40)")
     parser.add_argument("--cores", type=int, default=1, help="processes that practise and try at once (default 1)")
-    parser.add_argument("--no-battery", action="store_true", help="only the mission clock ends a flight")
     parser.add_argument("--watch", action="store_true", help="watch the hunter trained last")
     parser.add_argument("--mission", type=int, help="fly this mission with the hunter trained last and save it")
+    parser.add_argument("--elsewhere", action="store_true",
+                        help="try the hunter trained last on 50 missions each of: " + ", ".join(ELSEWHERE))
     parser.add_argument("--no-window", action="store_true", help="stop after the trial")
     parser.add_argument("--agent", type=Path, default=HERE / "hunter.npz", help="where the hunter is kept")
     options = parser.parse_args(arguments)
     if options.mission is not None and not 0 <= options.mission <= 999_999_999:
         parser.error("--mission must be from 0 to 999999999")
-    if options.cores < 1 or options.missions < 1:
-        parser.error("--cores and --missions must be at least 1")
-    if (options.watch or options.mission is not None) and not options.agent.exists():
+    if min(options.cores, options.missions, options.rounds) < 1:
+        parser.error("--cores, --missions and --rounds must be at least 1")
+    if (options.watch or options.elsewhere or options.mission is not None) and not options.agent.exists():
         parser.error(f"{options.agent} does not exist yet. Train a hunter first: python examples/hunt_by_radio.py")
     return options
 
 
 def main() -> None:
     options = parse()
-    battery = not options.no_battery
-    if options.watch or options.mission is not None:
-        ear = Ear.load(options.agent)
+    if options.watch or options.elsewhere or options.mission is not None:
+        policy = Policy.load(options.agent)
     else:
         options.agent.parent.mkdir(parents=True, exist_ok=True)    # before the practice, not after
-        ear = train(cores=options.cores)
-        ear.save(options.agent)
+        policy = train(options.rounds, cores=options.cores)
+        policy.save(options.agent)
         print(f"\nTrying it on {options.missions} missions it has never seen ...")
-        for name, who in (("The hunter", ear), ("Flying at random", None)):
-            flown = share_out(trial, [(who, 10_000 + k, battery) for k in range(options.missions)], options.cores)
-            found = [seconds for captured, seconds in flown if captured]
-            print(f"{name} finds {len(found)} of the {len(flown)} jammers"
-                  + (f", half of them within {np.median(found):.0f} s." if found else "."))
-        if battery:
-            print("The battery lasts 1,000 m and ends most of these hunts. With --no-battery only the clock does.")
+        print(f"The hunter finds {tally(policy, options.missions, options.cores)}.")
+        print(f"Flying at random finds {tally(None, options.missions, options.cores)}.")
         print(f"The hunter is in {options.agent}")
-    if options.mission is not None:
-        env = world(battery, True)
-        info = fly(env, options.mission, Hunter(ear).best)
+    if options.elsewhere:
+        print("Where the hunter never practised, on 50 missions each:")
+        for place in ELSEWHERE:
+            print(f"    {place + ':':28}{tally(policy, 50, options.cores, place)}")
+    elif options.mission is not None:
+        env = world()
+        info = fly(env, options.mission, policy.best)[3]
         path = env.save_flight(options.agent.with_name(f"hunter-{options.mission}"))
         print(f"Mission {options.mission}: {info['mission']['outcome']} after {info['time']:.0f} s. Fly against it with\n"
               f'    python -m drone_jammer --mission {options.mission} --compare "{path}"')
     elif not options.no_window:
-        watch(ear, battery)
+        watch(policy)
 
 
 if __name__ == "__main__":

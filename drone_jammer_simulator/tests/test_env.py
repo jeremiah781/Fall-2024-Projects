@@ -1,4 +1,5 @@
 import csv
+import math
 import sys
 import warnings
 
@@ -294,3 +295,32 @@ def test_several_jammers_in_the_environment():
     for wrong in ({"jammers": 0}, {"jammers": 4}, {"jammer_speed": -1}):
         with pytest.raises(ValueError, match="jammer"):
             DroneJammerEnv(**wrong)
+
+
+def test_the_direction_finder_can_be_in_the_observation():
+    plain, env = DroneJammerEnv(spectrogram=False), DroneJammerEnv(spectrogram=False, direction_finder=True)
+    assert env.observation_space.shape == (19,) and DroneJammerEnv(direction_finder=True).observation_space.shape == (4513,)
+    a, b = plain.reset(seed=4)[0], env.reset(seed=4)[0]
+    off = []
+    for action in (3, 3, 1, 6) * 5:
+        finder, gap = env.sim.finder, env.sim.jammer - env.sim.position
+        assert np.array_equal(a, b[:16]) and env.observation_space.contains(b)      # all the rest is as it was
+        assert b[16:18] == pytest.approx([math.cos(finder.bearing), math.sin(finder.bearing)], abs=1e-6)
+        assert 0 < b[18] == pytest.approx(1 - finder.spread / math.radians(60), abs=1e-6)
+        off.append(math.remainder(finder.bearing - math.atan2(gap[1], gap[0]), 2 * math.pi))
+        a, b = plain.step(action)[0], env.step(action)[0]
+    assert 0.01 < np.abs(off).mean() < 1                # what is measured is near the truth, and never the truth
+    near = b[18]
+    env.sim.jammer = env.sim.position + [900.0, 0.0]    # far off the field: hardly heard, so not sure
+    assert env.step(0)[0][18] < near - 0.2
+
+
+def test_the_direction_finder_goes_with_the_other_options():
+    hidden = DroneJammerEnv(reveal_state=False, spectrogram=False, direction_finder=True)
+    assert not hidden.reset(seed=0)[0][2:4].any() and hidden.reset(seed=0)[0][16:18].any()
+    stacked = DroneJammerEnv(frame_stack=2, spectrogram=False, direction_finder=True)
+    first, second = stacked.reset(seed=0)[0], stacked.step(0)[0]
+    assert first.shape == (38,) and np.array_equal(first[19:], second[:19]) and stacked.observation_space.contains(second)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        check_env(DroneJammerEnv(direction_finder=True), skip_render_check=True)

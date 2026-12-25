@@ -143,7 +143,9 @@ python -m drone_jammer --mission 1259 --compare examples/agent-1259.flight
 
 **Observation**: 4510 numbers. The first 4494 are the telemetry-band spectrogram, 107 frequencies × 42 moments, scaled to [-4, 4] against fixed levels, so a stronger jammer looks stronger. Then drone x, y; jammer x, y; velocity x, y; battery; time left; and the free distance along each of the 8 headings.
 
-`reveal_state=False` replaces the true drone position with the drone's own estimate and blanks the jammer position. That is the interesting problem: with the default, two subtractions solve it. `examples/hunt_by_radio.py` tries it.
+`reveal_state=False` replaces the true drone position with the drone's own estimate and blanks the jammer position. That is the interesting problem: with the default, two subtractions solve it. `examples/hunt_by_radio.py` flies that way.
+
+`direction_finder=True` appends three numbers, which makes 4513: the cosine and sine of the bearing that the drone's direction-finding antenna measures, and how sure the antenna is, from 1 down to 0 at a spread of 60° or more. This is the instrument the autopilot flies by, and it is a measurement, never the truth: a few degrees off most of the time, more where the signal is weak or a wall is in the way. With several jammers it points at the loudest.
 
 `spectrogram=False` leaves the radio picture out: 16 numbers remain and a step takes a third of the time, which suits agents that are told where the jammer is. `jammers=2` or `3` hides several, and `jammer_speed=3.0` sets them wandering; the jammer in the observation is then the nearest that is still sending.
 
@@ -161,7 +163,7 @@ python -m drone_jammer --mission 1259 --compare examples/agent-1259.flight
 python examples/train.py --cores 4
 ```
 
-`--cores` flies the practice missions of a round in that many processes. The agent that comes out is the same for any number of cores, bit for bit, because the dice of a round are thrown before its missions are shared out. Measured on a four-core machine that other people were using: about 4 rounds a second on one core (3.3 to 4.4), 7 on two (6.5 to 7.1) and 10 on four (9.9 to 12.2), plus under a second to start the processes. The usual 45 rounds take 12 to 16 s on one core, 8 s on two and 5 s on four. Practice no longer computes the radio picture, which this agent never looks at; that alone made it three times as fast.
+`--cores` flies the practice missions of a round in that many processes. The agent that comes out is the same for any number of cores, bit for bit, because the dice of a round are thrown before its missions are shared out. Measured on a four-core machine that other people were using: about 4 rounds a second on one core (3.3 to 4.4), 6 to 7 on two (5.3 to 7.1) and 10 on four (9.9 to 12.2), plus under a second to start the processes. The usual 45 rounds take 11 to 16 s on one core, 7 to 8 s on two and 5 s on four. Practice no longer computes the radio picture, which this agent never looks at; that alone made it three times as fast.
 
 ### An agent that hunts by radio
 
@@ -169,20 +171,33 @@ python examples/train.py --cores 4
 python examples/hunt_by_radio.py
 ```
 
-This one flies with `reveal_state=False`: no jammer position, only what the radio hears. It is not a learned policy. A tracker written by hand scores every place on a grid by how well a jammer there would explain the loudness heard so far, and the drone flies to the best place. Six numbers are learned, in thirty practice flights that take ten seconds: how loud the jammer is at a given distance, how fast that falls, by how much and for how long a reading can be off, and how near the start a jammer can be. The reward teaches them: it says how many metres closer each step brought the drone, which gives the distance at every reading. After practice the hunter is given the observation and nothing else. The whole command takes about a minute on one core; `--cores 4` shares out the practice and the trial.
+This one flies with `reveal_state=False`: it is never told where the jammer is. It goes by the drone's direction finder, which `direction_finder=True` puts in the observation. The network of `train.py` looks at eleven numbers: the cosine and sine of the measured bearing, how sure the antenna is, and the room along each of the eight headings. It learns which heading to fly by the same REINFORCE, starting from noise, in a thousand practice flights of six seconds each. That takes about 20 s on one core and the whole command half a minute; `--cores 4` shares out the practice and the trial. The reward is for practice only: when the hunter acts it is given the observation and nothing else, and a test proves it by showing a second hunter the observations of one flight while its own world flies another mission.
 
-On missions that none of the three had seen:
+On 200 missions that none of the three had seen (10,000 to 10,199), with the usual battery, good for 1,000 m, and the 300 s clock:
 
-| | With the battery, good for 1,000 m | `--no-battery`: only the 300 s clock |
-| --- | --- | --- |
-| Hunter by radio | 46 of 200 (23 %), half of them within 40 s | 71 of 80 (89 %), half within 107 s |
-| Flying at random | 0 of 200 | 0 of 80 |
-| Agent of `train.py`, told where the jammer is | 183 of 200 (92 %), half within 22 s | 75 of 80 (94 %), half within 22 s |
+| | Jammers found |
+| --- | --- |
+| Hunter by radio | 197 of 200 (98.5 %), half of them within 22 s |
+| Flying at random | 0 of 200 |
+| Agent of `train.py`, told where the jammer is | 183 of 200 (92 %), half within 22 s |
 
-Loudness is a poor compass: ground and buildings put a reading off by about 4 dB for a hundred metres at a time, and halving the distance adds only 7 dB. Far from the jammer the hunter knows roughly how far away it is but not on which side, and the battery seldom forgives a wrong first guess. The command itself tries 40 missions and finds 5 of them, or 34 with `--no-battery`; a share measured on 40 is good to about 7 points either way, and `--missions 200` gives a steadier figure. A network trained by REINFORCE on the slope of the loudness found 0 and 1 of 40 jammers in two attempts of two minutes each, which is why the tracker is written by hand. A jammer that sends a tone is not heard at all, and the other presets have not been tried.
+The same hunter, without more practice, on 50 missions each of worlds it never practised in (`--elsewhere`):
+
+| | Jammers found |
+| --- | --- |
+| The `Challenging` preset | 50 of 50, half of them within 23 s |
+| A jammer that sends a tone | 50 of 50, half within 23 s |
+| A jammer that sends noise | 50 of 50, half within 23 s |
+| Two jammers | both in 49 of 50, half within 66 s |
+
+Not being told is no handicap here, because the bearing is a good compass: six readings in ten are within 5° of the truth, and one in twenty is more than 20° off. What the hunter learns is little more than to fly the heading nearest the bearing; that rule, written by hand, found 996 of another 1,000 jammers and the hunter 994. The command itself tries 40 missions; `--missions 200` gives the figures above.
+
+It fails at a wall that stands squarely between the drone and the jammer. The bearing points through the wall, so the hunter slides along it to the spot in front of the jammer and wavers there until the battery or the clock runs out. It remembers nothing, so it cannot notice that it is getting nowhere; the autopilot does notice, and goes round. The three missions it loses, 10107, 10164 and 10189, all end like this. The restlessness of the measured bearing shakes it loose from most walls: flown on the true bearing instead, the same hunter loses 13 of the 200, and the agent of `train.py` loses its 17 the same way.
+
+The first version of this example had no antenna and went by how loud the jammer is, with a tracker written by hand. It found 46 of the same 200 jammers: loudness is a poor compass, and the battery does not forgive a wrong first guess. With the antenna, the drone's other instruments add nothing that these trials can show. A hunter that is also given the drone's own position found 997 of the 1,000 jammers, one that is also given the loudness 398 of 400 others where this one found 399, and one that looks at the bearing alone 397.
 
 ```bash
-python examples/hunt_by_radio.py --no-battery --cores 4
+python examples/hunt_by_radio.py --elsewhere --cores 4
 ```
 
 ```bash
