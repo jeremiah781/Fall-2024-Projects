@@ -53,6 +53,13 @@ jobs:
         # 3.10 is the oldest Python the package allows, 3.13 the one it is written on and
         # 3.15 the newest.  From 3.14 on pygame-ce takes the place of pygame: another library.
         python: ["3.10", "3.13", "3.15"]
+        # GitHub lends few Macs: of four Mac jobs at once it has dropped two or three for want
+        # of a machine, three runs in a row.  One Python there, the oldest and newest elsewhere.
+        exclude:
+          - os: macos-latest
+            python: "3.10"
+          - os: macos-latest
+            python: "3.15"
     steps:
       - uses: actions/checkout@v7
         with:
