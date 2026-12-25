@@ -301,3 +301,5 @@ Two things are exaggerated for the sake of the game: rain and fog weaken the sig
 [IMPROVEMENTS.md](IMPROVEMENTS.md) lists what was wrong with the original script and what replaced it.
 
 The typeface is [B612](https://b612-font.com), drawn for Airbus cockpit displays, under the SIL Open Font License (`drone_jammer/fonts/OFL.txt`).
+
+Made by [jeremiah781](https://github.com/jeremiah781).
