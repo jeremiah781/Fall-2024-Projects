@@ -30,7 +30,8 @@ The first time, the window takes you through a first hunt: five cards on the cha
 | `--compare my.flight` | shows a saved flight on the same map while you fly |
 | `my.flight --gif my.gif` | turns a saved flight into a GIF |
 | `--preset easy` | `easy`, `challenging` or `custom` |
-| `--jammer noise` | `sweep`, `noise` or `tone` |
+| `--jammer noise` | `sweep`, `noise`, `tone` or `spoof`, which is [fake GPS](#fake-gps) |
+| `--no-spoof-check` | the drone believes GPS even when its motion sensors say otherwise |
 | `--drones 2` | adds a wingman: a second drone that takes bearings of its own |
 | `--theme night` | `day`, `night` or `high_contrast` |
 | `--compact` | only the chart and the flight recorder; opening a tab brings the rest |
@@ -86,6 +87,41 @@ The map was found by measuring. Of the first 28,000 missions, 23 have the jammer
 **Today's hunt** (in Setup, or `--daily`) is one map a day with the standard settings, so everyone hunts the same jammer; only your first try counts. `Ctrl+C` copies the result of a flight as one line to pass on.
 
 Every mission has a number, at the bottom right. Type a friend's number there and you both hunt the same jammer.
+
+## Fake GPS
+
+A jammer takes GPS away. A spoofer makes it lie: it sends counterfeit satellite signals, and where they are stronger than the real ones the receiver follows them without noticing. The signal looks healthy, even stronger than usual, and the position is wherever the spoofer wants it. Here it leads the position away at 3 m a second, as far as 250 m.
+
+In Setup, the row *It sends* offers **Fake GPS** beside the three kinds of jamming; `--jammer spoof` starts with it. The chart then shows by how much the fake signal beats the real one, and the magenta line runs where the two are equally strong. Matching the satellites takes a thousandth of the power that drowning them does, so a spoofer sends 30 dB less than *Jammer power* is set to, and the window shows what it really sends.
+
+Fly the same hunt twice. First with a drone that believes its GPS:
+
+```bash
+python -m drone_jammer --jammer spoof --no-spoof-check --hunt --mission 5
+```
+
+![A hunt in which the drone believes fake GPS: it thinks it is 118 m from where it is, and its bearing lines start from the wrong places](docs/fake-gps.png)
+
+The title says "GPS looks strong", and the Receiver tab stays calm, because fake GPS hides under the noise just as the real signal does. Only the *GPS signal* gauge has a clue: more than the satellites deliver. A thin blue line on the chart shows the lie: it runs from the drone to where the drone thinks it is, with the metres between the two. Click the map and the drone stops beside the point; rule a bearing line and it starts from the wrong place.
+
+Then with the check:
+
+```bash
+python -m drone_jammer --jammer spoof --hunt --mission 5
+```
+
+Now the drone compares where GPS says it went with what its motion sensors felt. Once the two are more than 5 m apart over four seconds, which takes two to three seconds, the title turns to "Fake GPS" and the drone goes back to the last fix it trusted. From there it flies on dead reckoning, as it does when GPS is jammed, until the fake is gone and GPS has kept step with the sensors for four seconds.
+
+What the check is worth, measured with the window's time steps on missions 0 to 199 flown by the autopilot, and on 60 two-minute hunts in which the drone was sent by click to three places 180 m from the spoofer:
+
+| | Believes GPS | Checks GPS |
+| --- | --- | --- |
+| Spoofers the autopilot found | 200 of 200 | 200 of 200 |
+| Until the drone knows | never | 2.3 s for half of them, 3.3 s at most |
+| Furthest off during a two-minute hunt | 199 m for half of them, 251 m at most | 109 m for half of them, 300 m at most |
+| Off at the end of the two minutes, for half of them | 109 m or more | 57 m or more |
+
+On 120 flights without a spoofer, half of them in storms among moving obstacles, the check raised no alarm. It does not give GPS back: a spoofer that has been found out is as good as a jammer. The drone then flies on dead reckoning, and in wind and fog that drifts as far as the fake would have led. The autopilot finds a spoofer either way, because it flies up the bearing and never asks where it is.
 
 ## Replay, compare, share
 
@@ -154,13 +190,15 @@ python -m drone_jammer --mission 1259 --compare examples/agent-1259.flight
 
 `direction_finder=True` appends three numbers, which makes 4513: the cosine and sine of the bearing that the drone's direction-finding antenna measures, and how sure the antenna is, from 1 down to 0 at a spread of 60° or more. This is the instrument the autopilot flies by, and it is a measurement, never the truth: a few degrees off most of the time, more where the signal is weak or a wall is in the way. With several jammers it points at the loudest.
 
+`jammer_kind="spoof"` hides a spoofer instead of a jammer; the shapes stay the same. With `reveal_state=False` the position in the observation is then wherever the fake GPS has led it, unless the drone's own check has caught the fake; `spoof_check=False` switches the check off.
+
 `spectrogram=False` leaves the radio picture out: 16 numbers remain and a step takes a third of the time, which suits agents that are told where the jammer is. `jammers=2` or `3` hides several, and `jammer_speed=3.0` sets them wandering; the jammer in the observation is then the nearest that is still sending. `drones=2` adds the wingman, which keeps station by itself: the observation stays as it is, and `info` gains `wing_pos` and `wing_bearing`, the bearing the wingman measures, in radians.
 
 **Episode end**: `terminated` when every jammer is reached or the battery is empty; `truncated` when the mission clock runs out after 300 s (3,000 steps), or after `max_episode_steps` if you set it. `gym.make(..., max_episode_steps=500)` also cuts the episode, but from outside: the time left still counts to 300 s and there is no `mission` summary. `DroneJammerEnv(max_episode_steps=500)` gives you both.
 
 **Reward**: 0.1 per metre closer, −0.05 per step, −1 per collision, −50 for an empty battery or the mission clock running out, and 100 plus up to 20 for the battery left on reaching the jammer. Progress cancels out over any detour, so circling earns nothing.
 
-**`info`**: `drone_pos`, `jammer_pos`, `distance`, `cn0`, `jam_to_signal`, `snr` (telemetry), `gps`, `fix_error`, `bit_errors`, `energy`, `time`, `event`, `intrinsic_reward` (a novelty bonus) and, on the last step, `mission`. `jam_to_signal` is in dB over the GPS signal; the zero of the chart is about 34 on that scale (35 for noise, 32 for a tone).
+**`info`**: `drone_pos`, `jammer_pos`, `distance`, `cn0`, `jam_to_signal`, `snr` (telemetry), `gps`, `spoofed`, `fix_error`, `bit_errors`, `energy`, `time`, `event`, `intrinsic_reward` (a novelty bonus) and, on the last step, `mission`. `jam_to_signal` is in dB over the GPS signal; the zero of the chart is about 34 on that scale (35 for noise, 32 for a tone, 0 for a spoofer). `spoofed` is the truth, whether the receiver follows a fake; `gps` says `"spoofed"` only once the drone has noticed.
 
 `render_mode="human"` opens the same window on the agent's flight; `"rgb_array"` returns the picture.
 
@@ -239,6 +277,8 @@ python -m drone_jammer --mission 10011 --compare examples/hunter-10011.flight
 | Position without GPS | dead reckoning whose velocity error wanders; wind and fog make it worse |
 | Telemetry | two 16-bit coordinates, BPSK at 1 kbit/s on a 10 kHz carrier, matched-filter receiver |
 | Jammer | sweep, noise or tone, mixed into the actual samples before decoding |
+| Spoofer | fake GPS at 30 dB less than the power setting; it takes the receiver over once it is 3 dB stronger than the real signal and loses it when it is the weaker one; meanwhile C/N₀ reads as much higher as the fake is stronger, up to 55 dB-Hz, and the fix walks off at 3 m/s, as far as 250 m; an eighth of its power falls into the telemetry band, where it stays under the noise until the drone is within some 80 m |
+| Check against spoofing | GPS and the motion sensors, which feel what the airframe really does, compared over 4 s; more than 5 m apart and the drone goes by dead reckoning, until GPS has kept step with the sensors for 4 s |
 
 Two things are exaggerated for the sake of the game: rain and fog weaken the signal by up to 6 dB together (over a kilometre the real loss is negligible), and they slow the drone.
 

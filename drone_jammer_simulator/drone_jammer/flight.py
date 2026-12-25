@@ -16,13 +16,13 @@ import numpy as np
 
 from .config import JAMMER_KINDS, WEATHER_PARAMS, WEATHER_STATES, Config, RadioConfig, Rewards, WorldConfig
 from .field import GRID_NODES
-from .navigation import DEGRADED, LOCKED, LOST
+from .navigation import DEGRADED, LOCKED, LOST, SPOOFED
 from .radio import jam_to_signal_limit
 from .simulation import CAPTURED, CLOSE_ENOUGH, FLYING, NO_ENERGY, NO_TIME, REPORTED, Find, Reading, Simulation, WingReading
 
 SUFFIX = ".flight"
-VERSION = 2                     # 2 added several jammers that may move
-GPS_STATES = (LOCKED, DEGRADED, LOST)
+VERSION = 3                     # 2 added several jammers that may move, 3 spoofing
+GPS_STATES = (LOCKED, DEGRADED, LOST, SPOOFED)
 ENDINGS = (FLYING, CAPTURED, NO_ENERGY, NO_TIME, REPORTED)
 EVENTS = ("", "collision", *ENDINGS[1:], "found")
 NUMBERS = ("time", "distance", "jammer_dbm", "cn0", "bearing", "bearing_spread", "energy", "hour")
@@ -68,6 +68,7 @@ class Frozen:
             obstacles=np.array([r.obstacles for r in readings], dtype=np.float32),
             obstacle_velocity=np.array([r.obstacle_velocity for r in readings], dtype=np.float32),
             gps=np.array([GPS_STATES.index(r.gps) for r in readings], dtype=np.uint8),
+            spoofed=np.array([r.spoofed for r in readings], dtype=bool),
             event=np.array([EVENTS.index(r.event) for r in readings], dtype=np.uint8),
             state=np.array([WEATHER_STATES.index(r.weather_state) for r in readings], dtype=np.uint8),
             weather=np.array([[r.weather[k] for k in WEATHER_PARAMS] for r in readings]))
@@ -109,8 +110,9 @@ class Flight:
 
     @property
     def seconds_without_gps(self) -> float:
+        """Time without a position from the satellites: lost, not believed, or faked and believed."""
         times = np.array([r.time for r in self.readings])
-        lost = np.array([r.gps == LOST for r in self.readings])
+        lost = np.array([r.gps in (LOST, SPOOFED) or r.spoofed for r in self.readings])
         return float(np.sum(np.diff(times)[lost[1:]])) if len(times) > 1 else 0.0
 
     def same_map(self, sim: Simulation) -> bool:
@@ -145,7 +147,7 @@ class Flight:
             about = json.loads(str(data["about"]))
             if about["version"] > VERSION:
                 raise FlightError(f"{Path(path).name} was saved by a newer version of this program.")
-            if about["version"] == 1:
+            if about["version"] < VERSION:
                 _bring_up_to_date(data, about)
             return cls._rebuild(data, about)
         except FlightError:
@@ -158,7 +160,7 @@ class Flight:
     @classmethod
     def _rebuild(cls, data: dict, about: dict) -> Flight:
         count = len(data["time"])
-        shapes = {**{name: (count,) for name in (*NUMBERS, "index", "gps", "event", "state")},
+        shapes = {**{name: (count,) for name in (*NUMBERS, "index", "gps", "event", "state", "spoofed")},
                   **{name: (count, 2) for name in PAIRS}, "weather": (count, len(WEATHER_PARAMS)),
                   "shadow": (GRID_NODES, GRID_NODES)}
         boxes = data["obstacles"].shape[1:2]
@@ -183,6 +185,7 @@ class Flight:
         readings = [Reading(
             wing=wings[i],
             index=int(data["index"][i]), gps=GPS_STATES[data["gps"][i]], event=EVENTS[data["event"][i]],
+            spoofed=bool(data["spoofed"][i]),
             weather_state=WEATHER_STATES[data["state"][i]],
             weather=dict(zip(WEATHER_PARAMS, data["weather"][i].tolist())),
             jammers=data["jammers"][i].astype(float), active=data["active"][i].astype(bool),
@@ -208,6 +211,7 @@ class Flight:
         sim.position, sim.velocity = last.position.copy(), last.velocity.copy()
         sim.obstacles, sim.obstacle_velocity = last.obstacles.copy(), last.obstacle_velocity.copy()
         sim.navigator.estimate, sim.navigator.status = last.estimate.copy(), last.gps
+        sim.navigator.spoofed = last.spoofed
         sim.navigator.cn0 = sim.cn0 = last.cn0
         sim.finder.bearing, sim.finder.spread = last.bearing, last.bearing_spread
         if last.wing is not None:
@@ -225,8 +229,12 @@ class Flight:
 
 
 def _bring_up_to_date(data: dict, about: dict) -> None:
-    """Version 1 knew one jammer, which stood still."""
-    count, place = len(data["time"]), data.pop("jammer").astype(float).reshape(2)
+    """Before version 3 no receiver was ever spoofed.  Version 1 knew one jammer, which stood still."""
+    count = len(data["time"])
+    data["spoofed"] = np.zeros(count, dtype=bool)
+    if about["version"] > 1:
+        return
+    place = data.pop("jammer").astype(float).reshape(2)
     guess, over = about.pop("guess"), about["status"] in (CAPTURED, REPORTED)
     data["jammers"] = np.tile(place, (count, 1, 1))
     data["active"] = np.ones((count, 1), dtype=bool)
@@ -256,7 +264,7 @@ def _wing_readings(data: dict, count: int, size: float) -> list:
 LIMITS = {"bits_per_coordinate": (1, 64), "min_obstacles": (0, 200), "max_obstacles": (0, 200), "jammers": (1, 3),
           "drones": (1, 2),
           "response_time": (0, 30), "dynamic_obstacle_ratio": (0, 1), "jammer_speed": (0, 100),
-          "shadow_std": (0, 400), "wall_loss_db": (0, 1400)}
+          "shadow_std": (0, 400), "wall_loss_db": (0, 1400), "spoof_backoff_db": (0, 60), "spoof_pull": (0, 30)}
 
 
 def _section(kind, stored: dict):

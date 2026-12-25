@@ -20,7 +20,7 @@ from tests.test_gui import click, pass_time, places, press
 from tests.test_play import FakePad, on_chart, right_click
 
 OWN = {"velocity": 3.0, "dynamic_obstacle_ratio": 0.5, "use_energy": True, "use_time": False, "jammer_eirp_dbm": 9.0,
-       "symbol_rate": 2000.0, "carrier_freq": 20000.0, "jammers": 2, "jammer_speed": 0.0, "drones": 1, "jammer_kind": "noise",
+       "symbol_rate": 2000.0, "carrier_freq": 20000.0, "jammers": 2, "jammer_speed": 0.0, "drones": 1, "spoof_check": True, "jammer_kind": "noise",
        "weather": {"rain_intensity": 0.5, "fog_density": 1.0, "wind_speed": 4.0, "wind_direction": 1.0,
                    "turbulence_intensity": 0.2, "gust_frequency": 0.1, "cloud_cover": 0.9}}
 

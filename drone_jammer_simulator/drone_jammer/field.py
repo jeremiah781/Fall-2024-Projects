@@ -1,4 +1,4 @@
-"""How strong the jammer is at any point of the field.
+"""How strong the jammer, or the spoofer, is at any point of the field.
 
 Received power follows a link budget in dB:
 
@@ -32,6 +32,13 @@ def weather_loss_db(weather: dict) -> float:
     rain = 1 - 0.3 * weather.get("rain_intensity", 0.0)
     fog = 1 - 0.3 * weather.get("fog_density", 0.0)
     return float(-20 * np.log10(rain * fog))
+
+
+def transmitted_dbm(radio: RadioConfig) -> float:
+    """What the transmitter really sends: a spoofer far less than the power setting says."""
+    if radio.jammer_kind == "spoof":
+        return radio.jammer_eirp_dbm - radio.spoof_backoff_db
+    return radio.jammer_eirp_dbm
 
 
 def add_dbm(levels, axis=-1):
@@ -71,7 +78,7 @@ class InterferenceField:
             distance = np.maximum(np.linalg.norm(points - self.jammers[k], axis=1), 1.0)
             loss = (reference_loss_db(self.radio.gps_freq)
                     + 10 * self.radio.path_loss_exponent * np.log10(distance))
-            columns.append(self.radio.jammer_eirp_dbm - loss + shadow
+            columns.append(transmitted_dbm(self.radio) - loss + shadow
                            - self.wall_loss_db(points, rects, k) - weather_db)
         return np.column_stack(columns) if columns else np.full((len(points), 1), SILENCE_DBM)
 
@@ -84,7 +91,7 @@ class InterferenceField:
         v, u = row - i, column - j
         (a, b), (c, d) = self.shadow[i:i + 2, j:j + 2].tolist()
         shadow = self.radio.shadow_std * ((1 - v) * ((1 - u) * a + u * b) + v * ((1 - u) * c + u * d))
-        base = (self.radio.jammer_eirp_dbm - 20 * math.log10(4 * math.pi * self.radio.gps_freq / SPEED_OF_LIGHT)
+        base = (transmitted_dbm(self.radio) - 20 * math.log10(4 * math.pi * self.radio.gps_freq / SPEED_OF_LIGHT)
                 + shadow - weather_db)
         heard = []
         for k, place in enumerate(self.jammers.tolist()):
@@ -96,9 +103,14 @@ class InterferenceField:
         return heard
 
     def power_dbm(self, points, rects, weather_db: float = 0.0):
-        """Received jamming at each point, in dBm."""
+        """Received jamming at each point, in dBm.
+
+        Jammers add up.  Of several fake signals a receiver follows one, the strongest.
+        """
         each = self.each_dbm(points, rects, weather_db)
-        return each[:, 0] if each.shape[1] == 1 else add_dbm(each)
+        if each.shape[1] == 1:
+            return each[:, 0]
+        return each.max(axis=1) if self.radio.jammer_kind == "spoof" else add_dbm(each)
 
     def grid_dbm(self, rects, weather_db: float = 0.0):
         """Received power on a ``GRID_NODES`` square grid; row 0 is y = 0."""

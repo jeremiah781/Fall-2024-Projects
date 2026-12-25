@@ -8,10 +8,11 @@ import pygame
 import pygame.gfxdraw
 
 from ..config import JAMMER_KINDS, PRESETS, WEATHER_PARAMS, WEATHER_STATES
-from ..field import weather_loss_db
-from ..radio import jam_to_signal_limit
+from ..field import transmitted_dbm, weather_loss_db
+from ..navigation import LOST, SPOOF_REACH, SPOOFED
+from ..radio import jam_to_signal_limit, strongest_real_cn0
 from ..simulation import CAPTURED, CLOSE_ENOUGH, FLYING, NO_ENERGY, REPORTED
-from . import symbols
+from . import symbols, wording
 from .chart import WING_SYMBOL
 from .draw import dashes, polygon, polyline, stroke
 from .preferences import TEXT_SIZES
@@ -27,13 +28,13 @@ MISSION_KEYS = (            # an environment keeps these to itself
     ("Arrows, W A S D", "Fly by hand; Shift is slow"),
     ("P", "Autopilot on or off"),
     ("B", "Start or end a hunt"),
-    ("Right-click, X", "Mark the jammer in a hunt"),
+    ("Right-click, X", "Mark the {thing} in a hunt"),
     ("O", "Rule a bearing line"),
     ("Enter", "Report the mark"),
     ("N  Z", "New mission, same again"),
     (",  .", "Slower, faster"),
     ("E  C  U", "Easy, Challenging, Custom"),
-    ("J", "Next jammer waveform"),
+    ("J", "Change what the {thing} sends"),
     ("V  F1", "Sound, the first hunt again"),
     ("Ctrl+S  Ctrl+G", "Save the flight, make a GIF"),
     ("Ctrl+C", "Copy the result to pass on"),
@@ -58,9 +59,23 @@ def tabs_of(app) -> tuple:
     return ("Receiver", "Weather", "Setup", "Legend") if app.external else ("Receiver", "Weather", "Setup", "Record", "Legend")
 
 
+def gps_title(reading) -> tuple[str, bool]:
+    """What the drone makes of GPS, and whether that is an alarm.
+
+    A fake that it has not noticed looks like the best of signals, and the title says no more than that.
+    """
+    if reading.gps == SPOOFED:
+        return "Fake GPS", True
+    if reading.gps == LOST:
+        return "GPS lost", True
+    if reading.spoofed:
+        return "GPS looks strong", False
+    return ("GPS weakening" if reading.gps == "degraded" else "GPS locked"), False
+
+
 def headline(app, reading) -> tuple[str, str, bool]:
     """``(title, sentence, alarm)`` for the state the drone is in."""
-    sim, unit = app.sim, app.chart.unit
+    sim, unit, thing = app.sim, app.chart.unit, app.chart.words.thing
     if app.recorder.cursor is None and app.over:
         flown, count = f"{clock_text(sim.time)} and {say_distance(sim.distance_flown, unit)}", len(sim.jammers)
         points = sim.hunt_score() if app.session.hunt else sim.score()
@@ -73,29 +88,37 @@ def headline(app, reading) -> tuple[str, str, bool]:
                 return title, f"{score} It took {flown}.", False
             good = sum(find.error <= CLOSE_ENOUGH for find in sim.finds)
             return f"{good} of {count} found", f"{score} The worst report was {off} off.", False
-        away, which = say_distance(sim.distance, unit), "the jammer" if count == 1 else "the next jammer"
+        away, which = say_distance(sim.distance, unit), f"the {thing}" if count == 1 else f"the next {thing}"
         if sim.status == CAPTURED:
             left = f", {sim.energy:.0f} % battery left" if sim.config.world.use_energy else ""
-            return "Jammer found" if count == 1 else f"All {count} jammers found", f"{score} It took {flown}{left}.", False
+            title = f"{thing.capitalize()} found" if count == 1 else f"All {count} {thing}s found"
+            return title, f"{score} It took {flown}{left}.", False
         if sim.status == NO_ENERGY:
             return "Battery empty", f"{score} It fell {away} short of {which}.", False
         title = "Out of steps" if sim.status == FLYING else "Out of time"
         return title, f"{score} It was still {away} from {which}.", False
+    title, alarm = gps_title(reading)
     if app.chart.blind and app.recorder.cursor is None:
-        title = {"lost": "GPS lost", "degraded": "GPS weakening"}.get(reading.gps, "GPS locked")
         mark = app.session.mark
         if mark is None:
-            words = "Click to fly, press O for a bearing line, right-click to mark the jammer."
+            hint = f"Click to fly, press O for a bearing line, right-click to mark the {thing}."
         else:
             gap = float(np.linalg.norm(mark - reading.estimate))
-            words = f"Your mark is {say_distance(gap, unit)} from the drone. Enter reports it."
-        return title, words, reading.gps == "lost"
+            hint = f"Your mark is {say_distance(gap, unit)} from the drone. Enter reports it."
+        return title, hint, alarm
     off = say_distance(max(reading.fix_error, 1), unit)
-    if reading.gps == "lost":
-        return "GPS lost", f"Dead reckoning puts the drone about {off} from where it really is.", True
+    if reading.gps == SPOOFED and reading.spoofed:
+        return title, f"GPS and the motion sensors disagree. Dead reckoning is {off} off.", alarm
+    if reading.gps == SPOOFED:      # it waits for GPS to keep step with the sensors for a while
+        return title, f"The fake is gone. The drone is making sure, still {off} off.", alarm
+    if reading.gps == LOST:
+        return title, f"Dead reckoning puts the drone about {off} from where it really is.", alarm
+    if reading.spoofed:     # the title is what the drone believes; this is the truth
+        growing = sim.config.radio.spoof_pull > 0 and reading.fix_error < SPOOF_REACH - 2
+        return title, f"It is fake: the position is off by {off}{' and growing' if growing else ''}.", alarm
     if reading.gps == "degraded":
-        return "GPS weakening", f"Still tracking, position off by about {off}.", False
-    return "GPS locked", f"The drone knows its position to within {off}.", False
+        return title, f"Still tracking, position off by about {off}.", alarm
+    return title, f"The drone knows its position to within {off}.", alarm
 
 
 class Panel:
@@ -193,6 +216,7 @@ class Panel:
         app, pen, theme = self.app, self.app.pen, self.app.theme
         radio, world = app.sim.config.radio, app.sim.config.world
         over = reading.jam_to_signal(radio.gps_rx_dbm) - jam_to_signal_limit(radio)
+        kind, say = radio.jammer_kind, app.chart.words
         errors = frame.bit_errors
         known = app.chart.jammer_visible(reading)
         bearing = symbols.compass(reading.bearing)
@@ -203,13 +227,16 @@ class Panel:
             about = "All dealt with" if not left else f"{left} left, nearest {away}" if known else f"{left} left to find"
         # A receiver that lost its lock needs a stronger signal to get it back.
         needed = radio.reacquire_threshold if reading.gps == "lost" else radio.tracking_threshold
+        # More than the satellites deliver: the one thing about a fake that an instrument shows.
+        strong = reading.cn0 > strongest_real_cn0(radio)
         rows = (
-            ("Jamming", over, -30, 40, 0, over > 0, "At the GPS limit" if abs(over) < 0.5 else f"{abs(over):.0f} dB {'over' if over > 0 else 'under'} GPS limit"),
-            ("GPS signal", reading.cn0, 0, 50, needed, reading.gps == "lost",
+            (say.gauge, over, -30, 40, 0, over > 0, say.level if abs(over) < 0.5 else wording.level(kind, over)),
+            ("GPS signal", reading.cn0, 0, 50, needed, reading.gps == "lost" or strong,
+             f"{reading.cn0:.0f} dB-Hz, too strong" if strong else
              f"{f'{reading.cn0:.0f} dB-Hz' if reading.cn0 >= 1 else 'No signal'}, needs {needed:.0f}"),
             ("Telemetry", None, 0, 32, None, errors > 0,
              f"{errors} of {len(frame.sent)} bits wrong" if errors else "All bits correct"),
-            ("Jammer", reading.distance if known and left else None, 0, 0.75 * world.size, None, False, about),
+            (say.thing.capitalize(), reading.distance if known and left else None, 0, 0.75 * world.size, None, False, about),
         )
         step, bar_x = pen.px(29), rect.x + pen.px(96)
         value_width = pen.px(212)
@@ -349,7 +376,7 @@ class Panel:
         toward = symbols.compass(math.atan2(reading.wind[1], reading.wind[0]))
         lines = [
             f"Rain and fog hold the drone to {100 * slow:.0f} % of its speed.",
-            f"They take {loss:.1f} dB off the jammer's signal.",
+            f"They take {loss:.1f} dB off the {self.app.chart.words.thing}'s signal.",
             "The air is still." if speed < 0.3 else
             f"{'Gust' if speed > reading.weather['wind_speed'] + 1 else 'Wind'}, {speed:.1f} m/s toward {toward:03d}°.",
             "Without GPS, a third of the wind goes uncorrected." if speed >= 0.3 else "",
@@ -423,14 +450,14 @@ class Panel:
             world.jammer_speed = JAMMER_PACE if moving else 0.0
         y += line
         value = self._slide(target, rect, y, "Jammer power", radio.jammer_eirp_dbm, -15, 25, 1,
-                            f"{radio.jammer_eirp_dbm:+.0f} dBm")
+                            f"{transmitted_dbm(radio):+.0f} dBm")     # what it really sends: a spoofer far less
         if value is not None:
             radio.jammer_eirp_dbm = value
         y += line
-        picked = ui.choice(target, "kind", self._row(target, rect, y, "Jammer waveform"),
-                           tuple(k.capitalize() for k in JAMMER_KINDS), radio.jammer_kind.capitalize())
+        picked = ui.choice(target, "kind", self._row(target, rect, y, "It sends"),
+                           tuple(wording.CHOICES[k] for k in JAMMER_KINDS), wording.CHOICES[radio.jammer_kind])
         if picked:
-            app.set_waveform(picked.lower())
+            app.set_waveform(next(k for k in JAMMER_KINDS if wording.CHOICES[k] == picked))
         y += line
         space = self._row(target, rect, y, "Telemetry")      # two short scales: how fast, and on which carrier
         value = self._slide_in(target, pygame.Rect(space.x, y, half - pen.px(16), space.height), "Telemetry rate",
@@ -504,13 +531,13 @@ class Panel:
 
     # -- legend -------------------------------------------------------------------------
     def _draw_legend(self, target, rect) -> None:
-        pen, ui = self.app.pen, self.app.ui
+        pen, ui, say = self.app.pen, self.app.ui, self.app.chart.words
         entries = (
             ("Drone", self._show_drone), ("Wingman, second drone", self._show_wingman),
             ("Where it thinks it is", self._show_belief),
             ("Path flown and believed", self._show_paths), ("Compass, 3 means 030°", self._show_compass),
-            ("Jammer", self._show_jammer), ("Direction of the signal", self._show_bearing),
-            ("Edge of usable GPS", self._show_limit), ("Height lines, every 5 dB", self._show_contours),
+            (say.legend, self._show_jammer), ("Direction of the signal", self._show_bearing),
+            (say.edge, self._show_limit), ("Height lines, every 5 dB", self._show_contours),
             ("Obstacle, blocks radio", self._show_obstacle), ("Moving obstacle", self._show_moving),
             ("Rain and wind", self._show_weather), ("Wind, 8 m/s to 090°", self._show_barb),
             ("Route", self._show_route), ("Your mark in a hunt", self._show_mark),
@@ -558,14 +585,14 @@ class Panel:
             pen.text(target, pen.fit(words, "body", room), (box.right + pen.px(12), box.centery), "body", theme.ink, "midleft")
 
     def _draw_keys(self, target, rect, keys) -> None:
-        pen, theme = self.app.pen, self.app.theme
+        pen, theme, thing = self.app.pen, self.app.theme, self.app.chart.words.thing
         gap = min(pen.px(26), rect.height // len(keys))
         key_width = max(pen.width(key, "strong") for key, _ in keys) + pen.px(14)
-        for i, (key, words) in enumerate(keys):
+        for i, (key, does) in enumerate(keys):
             y = rect.y + gap // 2 + i * gap
             pen.text(target, key, (rect.x, y), "strong", theme.ink, "midleft")
-            pen.text(target, pen.fit(words, "body", rect.width - key_width), (rect.x + key_width, y), "body",
-                     theme.quiet, "midleft")
+            pen.text(target, pen.fit(does.format(thing=thing), "body", rect.width - key_width), (rect.x + key_width, y),
+                     "body", theme.quiet, "midleft")
 
     def _show_route(self, target, x, y) -> None:
         pen, theme = self.app.pen, self.app.theme
@@ -615,7 +642,8 @@ class Panel:
         pen.text(target, "3", (x - pen.px(16), y + pen.px(8)), "tick", theme.nav, "center")
 
     def _show_jammer(self, target, x, y) -> None:
-        symbols.jammer(self.app.pen, target, (x, y + self.app.pen.px(11)), self.app.theme.jam, self.app.theme.paper, 40)
+        draw = symbols.transmitter(self.app.sim.config.radio.jammer_kind)
+        draw(self.app.pen, target, (x, y + self.app.pen.px(11)), self.app.theme.jam, self.app.theme.paper, 40)
 
     def _show_bearing(self, target, x, y) -> None:
         pen, theme = self.app.pen, self.app.theme

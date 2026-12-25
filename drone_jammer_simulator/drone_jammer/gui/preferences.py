@@ -20,6 +20,7 @@ MISSION = {
     "jammer_eirp_dbm": ("radio", -15.0, 25.0), "symbol_rate": ("radio", 500.0, 4000.0),
     "carrier_freq": ("radio", 5e3, 45e3), "jammers": ("world", 1, 3), "jammer_speed": ("world", 0.0, 10.0),
     "drones": ("world", 1, 2),
+    "spoof_check": ("radio", False, True),
 }
 
 

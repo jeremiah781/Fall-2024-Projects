@@ -39,6 +39,9 @@ class DroneJammerEnv(gym.Env):
     and the free distance along each of the eight actions (1 means clear for
     100 m).  With ``reveal_state=False`` the drone position is the drone's own
     estimate and the jammer position is zero, so the agent has to use the radio.
+    With ``jammer_kind="spoof"`` that estimate is wherever the fake GPS has led
+    it, unless the drone's own check has caught the fake; ``spoof_check=False``
+    switches the check off.
 
     ``spectrogram=False`` leaves the radio picture out: 16 numbers remain, and a step
     takes a third of the time.  With several jammers, the one in the observation
@@ -56,7 +59,7 @@ class DroneJammerEnv(gym.Env):
     after ``max_episode_steps``, if you set it.
 
     **Arguments that overlap** ``config`` is copied, never changed.  ``space_size``,
-    ``velocity``, ``gps_freq``, ``jammer_kind``, ``jammers``, ``jammer_speed`` and ``drones`` override it when given, and
+    ``velocity``, ``gps_freq``, ``jammer_kind``, ``spoof_check``, ``jammers``, ``jammer_speed`` and ``drones`` override it when given, and
     ``velocity`` also overrides the speed of a ``preset``.  A field larger than a
     kilometre gets a proportionally larger battery and time allowance.
     """
@@ -68,7 +71,7 @@ class DroneJammerEnv(gym.Env):
                  fullscreen: bool = False, compact_mode: bool = False, theme: str | None = None,
                  seed: int | None = None, use_logging: bool = False, frame_stack: int = 1,
                  max_episode_steps: int | None = None, reveal_state: bool = True,
-                 jammer_kind: str | None = None, jammers: int | None = None,
+                 jammer_kind: str | None = None, spoof_check: bool | None = None, jammers: int | None = None,
                  jammer_speed: float | None = None, drones: int | None = None,
                  spectrogram: bool = True, preset: str | None = None,
                  direction_finder: bool = False,
@@ -103,6 +106,8 @@ class DroneJammerEnv(gym.Env):
             config.radio.gps_freq = float(gps_freq)
         if jammer_kind is not None:
             config.radio.jammer_kind = jammer_kind
+        if spoof_check is not None:
+            config.radio.spoof_check = bool(spoof_check)
         if jammers is not None:
             config.world.jammers = int(jammers)
         if jammer_speed is not None:
@@ -268,13 +273,14 @@ class DroneJammerEnv(gym.Env):
             self._frames.append(vector)
         radio = self.config.radio
         thermal = radio.noise_dbm_hz + 10 * math.log10(radio.sample_rate / 2)
-        unwanted = 10 * math.log10(10 ** (sim.jammer_dbm / 10) + 10 ** (thermal / 10))
+        unwanted = 10 * math.log10(10 ** (sim.link.in_band_dbm(sim.jammer_dbm) / 10) + 10 ** (thermal / 10))
         info = {
             "distance": sim.distance, "snr": radio.telemetry_rx_dbm - unwanted, "cn0": sim.cn0,
             "jam_to_signal": reading.jam_to_signal(radio.gps_rx_dbm), "gps": sim.navigator.status,
             "fix_error": reading.fix_error, "bit_errors": frame.bit_errors if frame else None, "energy": sim.energy,
             "time": sim.time, "drone_pos": sim.position.copy(), "jammer_pos": sim.jammer.copy(),
-            "jammers_left": int(sim.active.sum()), "event": sim.event, "intrinsic_reward": 0.0}
+            "jammers_left": int(sim.active.sum()), "event": sim.event, "intrinsic_reward": 0.0,
+            "spoofed": reading.spoofed}         # the truth; "gps" says "spoofed" only once the drone has noticed
         if sim.wing is not None:
             info.update(wing_pos=sim.wing.position.copy(), wing_bearing=sim.wing.finder.bearing)
         return np.concatenate(self._frames), info

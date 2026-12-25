@@ -9,6 +9,8 @@ import pytest
 from drone_jammer import DroneJammerEnv, Simulation
 from drone_jammer.__main__ import parse
 from drone_jammer.gui.app import App
+from drone_jammer.gui.draw import Pen
+from drone_jammer.gui.panel import headline
 from drone_jammer.gui.theme import THEMES, get_theme
 from drone_jammer.simulation import CAPTURED, FLYING
 
@@ -569,3 +571,115 @@ def test_command_line():
     assert parse(["--drones", "2"]).drones == 2 and parse([]).drones is None
     with pytest.raises(SystemExit):
         parse(["--seed", "-1"])
+
+
+# -- a spoofer ------------------------------------------------------------------------
+def spoofed(check=False, number=5, **window) -> App:
+    """A window on mission 5, which begins within reach of the spoofer."""
+    sim = Simulation(seed=number)
+    sim.config.radio.jammer_kind, sim.config.radio.spoof_check = "spoof", check
+    sim.start(number)
+    return App(sim, offscreen=True, **window)
+
+
+def lettered(app, monkeypatch) -> list:
+    """Every word printed in the next frame."""
+    found, original = [], Pen.text
+
+    def spy(pen, target, text, *rest, **options):
+        found.append(text)
+        return original(pen, target, text, *rest, **options)
+    monkeypatch.setattr(Pen, "text", spy)
+    app.draw()
+    monkeypatch.setattr(Pen, "text", original)
+    return found
+
+
+@pytest.mark.parametrize("theme", THEMES)
+@pytest.mark.parametrize("check", [False, True])
+def test_every_view_draws_with_a_spoofer(theme, check):
+    for window in ({"size": (1180, 720)}, {"size": (900, 1060), "compact": True}):
+        app = spoofed(check, theme=theme, **window)
+        pass_time(app, 6)
+        reading = app.recorder.readings[-1]
+        assert reading.spoofed and reading.gps == ("spoofed" if check else "locked")
+        for tab in TABS if app.column_rect else ():
+            app.tab = tab
+            app.draw()
+        for flag in ("survey", "debug", "oblique"):
+            setattr(app.chart, flag, True)
+            app.draw()
+        app.close()
+
+
+def test_the_header_says_what_gps_claims_and_what_is_true():
+    app = spoofed(size=(1280, 800))
+    pass_time(app, 8)
+    reading = app.recorder.readings[-1]
+    title, words, alarm = headline(app, reading)
+    assert (title, alarm) == ("GPS looks strong", False) and 18 < reading.fix_error < 26
+    assert words == f"It is fake: the position is off by {reading.fix_error:.0f} m and growing."
+    app.set_spoof_check(True)
+    pass_time(app, 5)
+    title, words, alarm = headline(app, app.recorder.readings[-1])
+    assert (title, alarm) == ("Fake GPS", True) and words.startswith("GPS and the motion sensors disagree. Dead reckoning is ")
+    app.toggle_autopilot()                              # hover, while the spoofer falls all but silent
+    app.sim.config.radio.jammer_eirp_dbm -= 30
+    pass_time(app, 2)
+    title, words, alarm = headline(app, app.recorder.readings[-1])
+    assert (title, alarm) == ("Fake GPS", True) and words.startswith("The fake is gone. The drone is making sure, still ")
+    pass_time(app, 6)
+    assert headline(app, app.recorder.readings[-1])[0] == "GPS locked"
+    app.sim.config.radio.jammer_eirp_dbm += 30
+    app.toggle_autopilot()
+    while not app.over:
+        pass_time(app, 1)
+    assert headline(app, app.recorder.readings[-1])[0] == "Spoofer found"
+    app.close()
+
+
+def test_a_spoofer_is_never_called_a_jammer(monkeypatch):
+    app = spoofed(size=(1600, 1000))
+    pass_time(app, 8)
+    at = app.chart.to_screen(app.sim.jammer).tolist()
+    app.handle(pygame.event.Event(pygame.MOUSEMOTION, pos=at, rel=(1, 0), buttons=(0, 0, 0)))
+    seen = {}
+    for tab in TABS:
+        app.tab = tab
+        seen[tab] = lettered(app, monkeypatch)
+    for words in ("GPS looks strong", "Fake GPS", "Spoofer", "Fake GPS over real GPS, dB", "Fake GPS at the drone, dB over real GPS",
+                  "-27 dBm, fake GPS", "where fake GPS hides"):
+        assert words in seen["Receiver"], words
+    assert any(words.endswith("dB-Hz, too strong") for words in seen["Receiver"])
+    assert any(words.startswith("Every bit arrives, but the position is fake: ") for words in seen["Receiver"])
+    assert {"Spoofer, sends fake GPS", "Where fake GPS wins", "Mark the spoofer in a hunt"} <= set(seen["Legend"])
+    assert {"It sends", "Fake GPS", "-27 dBm"} <= set(seen["Setup"])
+    assert any(words.endswith("dB off the spoofer's signal.") for words in seen["Weather"])
+    named = {words for tab in TABS for words in seen[tab] if "jam" in words.lower()}
+    assert named == {"Jammers", "Jammer power"}         # the two settings keep their names
+    app.close()
+
+
+def test_the_lie_is_drawn_from_the_drone_to_where_it_thinks_it_is(monkeypatch):
+    def label(app):
+        """The metres between the two, as the chart would letter them, and whether it does."""
+        words = f"{app._shown_reading().fix_error:.0f} m"
+        return words, words in lettered(app, monkeypatch)
+    app = spoofed(size=(1600, 1000))
+    pass_time(app, 1)
+    words, shown = label(app)
+    assert not shown and float(words[:-2]) < 4          # too little to tell yet
+    pass_time(app, 9)
+    words, shown = label(app)
+    assert shown and 25 < float(words[:-2]) < 32
+    app.close()
+    app = spoofed(check=True, size=(1600, 1000))        # a drone that has seen through it believes no such thing
+    pass_time(app, 10)
+    words, shown = label(app)
+    assert not shown and float(words[:-2]) < 15
+    app.close()
+
+
+def test_the_command_line_takes_a_spoofer_and_can_switch_the_check_off():
+    options = parse(["--jammer", "spoof", "--no-spoof-check"])
+    assert options.jammer == "spoof" and options.no_spoof_check and not parse(["--jammer", "spoof"]).no_spoof_check

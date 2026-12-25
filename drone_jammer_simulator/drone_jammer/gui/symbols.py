@@ -1,4 +1,4 @@
-"""The chart symbols: drone, jammer, compass rose, wind barb."""
+"""The chart symbols: drone, jammer, spoofer, compass rose, wind barb."""
 from __future__ import annotations
 
 import itertools
@@ -54,14 +54,9 @@ def jammer(pen: Pen, target, center, color, rim, size=46, sending=True):
 
     def paint(big, f):
         u = big.get_width() / 46
-        cx, base = 23 * u, 37 * u
+        cx = 23 * u
         for shade, extra in ((rim, 2.0), (color, 0.0)):
-            thick = max(1, round((3.0 + 2 * extra) * u))
-            for foot in (-8, 8):
-                pygame.draw.line(big, shade, (cx + foot * u, base), (cx, 16 * u), thick)
-                pygame.draw.circle(big, shade, (cx + foot * u, base), thick / 2)
-            pygame.draw.circle(big, shade, (cx, 16 * u), (3.4 + extra) * u)
-            pygame.draw.circle(big, shade, (cx, base), (2.2 + extra) * u)
+            _mast(big, u, shade, extra)
             for radius in (9, 15) if sending else ():
                 for side in (0, 180):
                     points = []
@@ -74,6 +69,52 @@ def jammer(pen: Pen, target, center, color, rim, size=46, sending=True):
     symbol = pen.symbol(("jammer", color, rim, sending), pixels, paint)
     # The foot of the mast, not the middle of the picture, marks the position.
     pen.stamp(target, symbol, (center[0], center[1] - pixels * (37 / 46 - 0.5)))
+
+
+def _mast(big, u: float, shade, extra: float) -> None:
+    """The mast that every transmitter stands on, in a picture 46 ``u`` wide."""
+    cx, base = 23 * u, 37 * u
+    thick = max(1, round((3.0 + 2 * extra) * u))
+    for foot in (-8, 8):
+        pygame.draw.line(big, shade, (cx + foot * u, base), (cx, 16 * u), thick)
+        pygame.draw.circle(big, shade, (cx + foot * u, base), thick / 2)
+    pygame.draw.circle(big, shade, (cx, 16 * u), (3.4 + extra) * u)
+    pygame.draw.circle(big, shade, (cx, base), (2.2 + extra) * u)
+
+
+def spoofer(pen: Pen, target, center, color, rim, size=46, sending=True):
+    """A false satellite: the jammer's mast, carrying two solar panels where the radio arcs would be.
+
+    The panels stand clear of the head of the mast, or at chart size the three run
+    into one bar.  One that has been dealt with is the same bare mast as a jammer.
+    """
+    pixels = pen.px(size)
+    lean = math.radians(26)         # a satellite is drawn at a slant, which no mast on a chart is
+
+    def paint(big, f):
+        u = big.get_width() / 46
+        cx, top = 23 * u, 16 * u
+
+        def at(along, across):      # along the panels and across them, from the top of the mast
+            return (cx + (along * math.cos(lean) + across * math.sin(lean)) * u,
+                    top + (across * math.cos(lean) - along * math.sin(lean)) * u)
+        for shade, extra in ((rim, 2.0), (color, 0.0)):
+            _mast(big, u, shade, extra)
+            for side in (-1, 1) if sending else ():
+                near, far = side * 6.8, side * 16.3
+                pygame.draw.line(big, shade, at(0, 0), at(near, 0), max(1, round((1.7 + 2 * extra) * u)))
+                pygame.draw.polygon(big, shade, [at(near - side * extra, -3.4 - extra), at(far + side * extra, -3.4 - extra),
+                                                 at(far + side * extra, 3.4 + extra), at(near - side * extra, 3.4 + extra)])
+                if extra == 0:      # two cells to a panel
+                    middle = (near + far) / 2
+                    pygame.draw.line(big, rim, at(middle, -3.4), at(middle, 3.4), max(1, round(1.3 * u)))
+    symbol = pen.symbol(("spoofer", color, rim, sending), pixels, paint)
+    pen.stamp(target, symbol, (center[0], center[1] - pixels * (37 / 46 - 0.5)))
+
+
+def transmitter(kind: str):
+    """The symbol for what the transmitter sends: fake GPS or jamming."""
+    return spoofer if kind == "spoof" else jammer
 
 
 def waypoint(pen: Pen, target, center, color, rim, size=24):

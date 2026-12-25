@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-JAMMER_KINDS = ("sweep", "noise", "tone")
+JAMMER_KINDS = ("sweep", "noise", "tone", "spoof")       # the last sends fake GPS instead of drowning it
 WEATHER_STATES = ("Sunny", "Overcast", "Stormy", "Foggy")
 
 
@@ -43,6 +43,12 @@ class RadioConfig:
     # Jammer
     jammer_eirp_dbm: float = 3.0        # about 2 mW, a small plug-in jammer
     jammer_kind: str = "sweep"
+    # A spoofer has only to match the satellites, not to drown them, which takes about a
+    # thousandth of the power.  It sends this much less than ``jammer_eirp_dbm``, so that
+    # a mission plays at the same scale whatever the transmitter sends.
+    spoof_backoff_db: float = 30.0
+    spoof_pull: float = 3.0             # m/s at which a spoofer leads the position away
+    spoof_check: bool = True            # the drone compares GPS with its motion sensors
     # Propagation
     gps_freq: float = 1.57542e9         # Hz, GPS L1
     path_loss_exponent: float = 2.5

@@ -1,10 +1,11 @@
-"""What the drone hears: a beep that quickens and climbs as the jamming grows."""
+"""What the drone hears: a beep that quickens and climbs as the jamming, or the fake signal, grows."""
 from __future__ import annotations
 
 import numpy as np
 import pygame
 
 RATE = 44100
+BLIND = ("lost", "spoofed")         # the drone has no GPS it goes by: it warns once, and once more when that is over
 QUIET_DB, LOUD_DB = -12.0, 35.0     # over the GPS limit: where the beep starts, and is fastest
 STEPS = 24
 
@@ -52,11 +53,14 @@ class Sounds:
         self._gps, self._next = "locked", 0.0
 
     def listen(self, now: float, level: float, gps: str) -> None:
-        """Call while flying.  ``level`` is jamming in dB over the GPS limit."""
+        """Call while flying.  ``level`` is jamming in dB over the GPS limit, or the fake over the real signal.
+
+        A fake that the drone has not noticed sounds no warning: only the beep says how strong it is.
+        """
         if not self.available:
             return
-        if (gps == "lost") != (self._gps == "lost"):
-            self._play(self._lost if gps == "lost" else self._back)
+        if (gps in BLIND) != (self._gps in BLIND):
+            self._play(self._lost if gps in BLIND else self._back)
             self._next = now + 0.6          # the warning first
         self._gps = gps
         if now >= self._next:

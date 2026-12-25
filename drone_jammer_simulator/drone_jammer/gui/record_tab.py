@@ -255,9 +255,11 @@ class RecordTab:
             for shade, width in ((halo, 5), (color, 2)):
                 if shade:
                     pygame.draw.line(target, shade, (at.x - pen.px(34), y), (at.x - pen.px(8), y), max(1, pen.px(width)))
+        # Against a spoofer there is GPS all the time; what counts is how long it was not the real one.
+        fake = "spoof" in (mine.sim.config.radio.jammer_kind, other.sim.config.radio.jammer_kind)
         rows = [("Result", lambda f: self._ending(f)), ("Time and distance", lambda f:
                 f"{clock_text(f.sim.time)}, {say_distance(f.sim.distance_flown, unit)}"),
-                ("Without GPS", lambda f: f"{f.seconds_without_gps:.0f} s")]
+                ("Without true GPS" if fake else "Without GPS", lambda f: f"{f.seconds_without_gps:.0f} s")]
         if mine.hunt == other.hunt:         # a hunt is scored from 0 to 100, a flight on another scale
             rows.append(("Hunt score" if mine.hunt else "Score", lambda f: whole(f.score)))
         for i, (label, figure) in enumerate(rows):

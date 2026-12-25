@@ -224,6 +224,9 @@ def test_no_damage_gets_past_the_loader(tmp_path):
     lambda about: about["config"]["radio"].update(bits_per_coordinate=10 ** 9),
     lambda about: about["config"]["radio"].update(gps_freq=0),
     lambda about: about["config"]["radio"].update(jammer_kind="laser"),
+    lambda about: about["config"]["radio"].update(spoof_pull=-1.0),
+    lambda about: about["config"]["radio"].update(spoof_backoff_db=500.0),
+    lambda about: about["config"]["radio"].update(spoof_check="yes"),
     lambda about: about["config"]["rewards"].update(step=float("nan")),
     lambda about: about.update(frame_seed=-1),
     lambda about: about.update(collisions=float("inf")),
@@ -320,3 +323,34 @@ def test_a_file_is_the_old_one_or_the_new_one(tmp_path):
     assert path.read_bytes() == b"old" and [p.name for p in path.parent.iterdir()] == ["settings.json"]
     replace_file(path, lambda file: file.write(b"new"))
     assert path.read_bytes() == b"new"
+
+
+def test_a_spoofed_flight_comes_back_as_it_was(tmp_path):
+    config = Config()
+    config.radio.jammer_kind, config.radio.spoof_pull = "spoof", 2.5
+    sim = Simulation(config, seed=1009)             # a mission that begins out of the spoofer's reach
+    readings = [sim.reading()]
+    while sim.time < 12:
+        sim.advance(0.1, sim.autopilot_heading())
+        readings.append(sim.reading())
+    states = [(r.gps, r.spoofed) for r in readings]
+    assert {("locked", False), ("locked", True), ("spoofed", True)} <= set(states)      # taken over, then found out
+    flight = Flight.load(Flight.of(sim, readings, "You").save(tmp_path / "fake"))
+    assert [(r.gps, r.spoofed) for r in flight.readings] == states
+    radio = flight.sim.config.radio
+    assert (radio.jammer_kind, radio.spoof_pull, radio.spoof_backoff_db, radio.spoof_check) == ("spoof", 2.5, 30, True)
+    assert flight.sim.navigator.spoofed and flight.sim.navigator.status == "spoofed" and flight.same_map(sim)
+    assert flight.seconds_without_gps == pytest.approx(0.1 * sum(spoofed for _, spoofed in states[1:]))
+    assert flight.sim.telemetry(flight.readings[-1]).bit_errors == 0
+
+
+def test_flights_saved_before_there_were_spoofers_still_open(tmp_path):
+    def back_then(parts, about):
+        about["version"] = 2
+        for name in ("spoof_backoff_db", "spoof_pull", "spoof_check"):
+            del about["config"]["radio"][name]
+        del parts["spoofed"]
+    new = flown()
+    old = Flight.load(damaged(new.save(tmp_path / "new"), tmp_path / "old.flight", back_then))
+    assert len(old.readings) == len(new.readings) and not any(r.spoofed for r in old.readings)
+    assert old.sim.config.radio.spoof_check and old.same_map(new.sim)

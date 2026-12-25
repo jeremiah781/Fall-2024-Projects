@@ -11,10 +11,11 @@ import numpy as np
 import pygame
 import pygame.gfxdraw
 
-from ..field import GRID_NODES, weather_loss_db
+from ..field import GRID_NODES, transmitted_dbm, weather_loss_db
 from ..geometry import distance_to_rects
+from ..navigation import SPOOFED
 from ..radio import jam_to_signal_limit
-from . import symbols
+from . import symbols, wording
 from .draw import Pen, dashes, polygon, stroke, to_surface, trail
 from .oblique import TILT, paint_block
 from .relief import INTERVAL, SAFE_TINTS, Painter, paint, tint_table
@@ -22,7 +23,6 @@ from .theme import Theme, mix
 from .units import UNITS, format_distance, nice_step, say_distance
 
 Spot = namedtuple("Spot", "bend at ends angle")     # a place for lettering, in metres
-LIMIT_TEXT = "GPS unreliable beyond this line"
 SURVEY_RADIUS = 110.0       # m, how far from its track the drone maps the field
 WING_SYMBOL = 26            # px, the wingman's drone; the lead's is 34
 
@@ -50,7 +50,10 @@ def paint_sky(shift, cloud: float, fog: float, side: int, mist, clouds):
 
 
 def height_above_limit(field, rects, weather_db, radio):
-    """Interference above what GPS can take, on the whole field, in dB."""
+    """Interference above what GPS can take, on the whole field, in dB.
+
+    For a spoofer: the fake signal above the real one.
+    """
     return field.grid_dbm(rects, weather_db) - radio.gps_rx_dbm - jam_to_signal_limit(radio)
 
 
@@ -96,6 +99,16 @@ class Chart:
         self._labels, self._labels_at, self._labels_for = [], -1.0, None     # lettering, and when it was chosen
         self._motes = self._random.uniform(0, 1, (46, 2))
         self._clouds = self._random.uniform(0, 1, (7, 2))
+
+    @property
+    def words(self) -> wording.Words:
+        """For a jammer or for a spoofer, whichever is on the chart."""
+        return wording.of(self.sim.config.radio.jammer_kind)
+
+    @property
+    def _transmitter(self):
+        """Its symbol."""
+        return symbols.transmitter(self.sim.config.radio.jammer_kind)
 
     @property
     def view(self) -> tuple:
@@ -148,7 +161,7 @@ class Chart:
         radio, weather_db = replace(self.sim.config.radio), round(2 * weather_loss_db(reading.weather)) / 2
         field = copy.copy(self.sim.field)
         field.radio, field.jammers, field.active = radio, reading.jammers.copy(), reading.active.copy()
-        key = (id(self.sim.field), weather_db, radio.jammer_eirp_dbm, radio.jammer_kind,
+        key = (id(self.sim.field), weather_db, transmitted_dbm(radio), radio.jammer_kind,
                np.round(reading.obstacles[:, :2] / 3).tobytes(), np.round(reading.jammers / 4).tobytes(),
                reading.active.tobytes())
         return self._heights.request(key, field, reading.obstacles, weather_db, radio)
@@ -317,7 +330,7 @@ class Chart:
         self._draw_plans(target, reading, place)
         self._draw_rival(target, place)
         for k in self.visible_jammers(reading):
-            symbols.jammer(pen, target, place(reading.jammers[k]), theme.jam, theme.paper, sending=bool(reading.active[k]))
+            self._transmitter(pen, target, place(reading.jammers[k]), theme.jam, theme.paper, sending=bool(reading.active[k]))
 
         def hover(position, velocity, symbol):
             """A drone above its place on the ground.  Returns where it is drawn."""
@@ -493,13 +506,13 @@ class Chart:
             last = min(near, key=lambda spot: math.dist(spot.at, last.at)) if near else None
         self._lettered = pick([last] if last else []) or pick(self._spots)
         if self._lettered:
-            chosen.append((LIMIT_TEXT, self._lettered.at, "place", self.theme.jam, self.theme.land[2], self._lettered.angle))
+            chosen.append((self.words.line, self._lettered.at, "place", self.theme.jam, self.theme.land[2], self._lettered.angle))
         return chosen
 
     def _lettering_spots(self, points, inward) -> list:
         """Places where the limit line runs straight enough to be lettered."""
         pen, found = self.pen, []
-        span = math.ceil(pen.width(LIMIT_TEXT, "place") * 1.05 / (9 * pen.scale))
+        span = math.ceil(pen.width(self.words.line, "place") * 1.05 / (9 * pen.scale))
         for i in range(0, len(points) - span, 3):
             part = points[i:i + span + 1]
             chord = part[-1] - part[0]
@@ -645,12 +658,23 @@ class Chart:
         if reading.wing is not None:
             self._draw_wingman(target, reading.wing)
         for k in self.visible_jammers(reading):
-            symbols.jammer(pen, target, self.to_screen(reading.jammers[k]), theme.jam, theme.paper,
-                           sending=bool(reading.active[k]))
+            self._transmitter(pen, target, self.to_screen(reading.jammers[k]), theme.jam, theme.paper,
+                              sending=bool(reading.active[k]))
         heading = math.atan2(reading.velocity[1], reading.velocity[0]) if reading.velocity.any() else math.pi / 2
-        if np.linalg.norm(at - believed) > pen.px(12):
+        apart = float(np.linalg.norm(at - believed))
+        led = reading.spoofed and reading.gps != SPOOFED      # the drone goes by a fix that is being led away
+        if led:
+            stroke(target, theme.nav, at, believed, 1.4 * pen.scale)
+        elif apart > pen.px(12):
             dashes(target, theme.nav, [at.tolist(), believed.tolist()], 3, 4, 1.4)
+        if apart > pen.px(12):
             symbols.drone(pen, target, believed, heading, theme.nav, theme.paper, 28, hollow=True)
+            if led and reading.fix_error >= 5:
+                # How far the lie has got: on past the place it leads to, and clear of the compass rose.
+                away = (believed - at) / apart
+                side = "midleft" if away[0] > 0.5 else "midright" if away[0] < -0.5 else "midtop" if away[1] > 0 else "midbottom"
+                pen.text(target, say_distance(reading.fix_error, self.unit), at + away * max(apart + pen.px(20), pen.px(106)),
+                         "strong", theme.nav, side, halo=theme.paper)
         symbols.drone(pen, target, at, heading, theme.nav, theme.paper)
 
     def _draw_wingman(self, target, wing) -> None:
@@ -770,7 +794,7 @@ class Chart:
                   pygame.Rect(rect.x - left, rect.y, left, rect.height), pygame.Rect(rect.right, rect.y, right, rect.height)]
         strips = [strip.clip(window) for strip in strips]
         key = (tuple(rect), tuple(round(v, 2) for v in self.view), self.unit, self.grid_step, self.theme.name, pen.scale,
-               self.oblique, window.size)
+               self.oblique, window.size, self.words)
         if key == self._margins_key:
             for strip, picture in zip(strips, self._margins):
                 target.blit(picture, strip)
@@ -824,7 +848,7 @@ class Chart:
         swatch, tall = pen.px(28), pen.px(11)
         y = self.rect.bottom + pen.px(33)
         x = self.rect.right - swatch * len(tints)
-        pen.text(target, "Jamming over GPS limit, dB", (x - pen.px(12), y + tall // 2), "tick", theme.ink, "midright")
+        pen.text(target, self.words.key, (x - pen.px(12), y + tall // 2), "tick", theme.ink, "midright")
         for i, tint in enumerate(tints):
             pygame.draw.rect(target, tint.tolist(), (x + i * swatch, y, swatch, tall))
         pygame.draw.rect(target, theme.ink, (x, y, swatch * len(tints), tall), 1)
@@ -837,7 +861,7 @@ class Chart:
             return
         per_unit = 1 / UNITS[self.unit]
         length = nice_step(110 * pen.scale / self.pixels_per_metre / per_unit) * per_unit
-        width, room = round(length * self.pixels_per_metre), x - pen.px(24) - pen.width("Jamming over GPS limit, dB", "tick")
+        width, room = round(length * self.pixels_per_metre), x - pen.px(24) - pen.width(self.words.key, "tick")
         x, words = self.rect.x, f"{format_distance(length, self.unit, length)} {self.unit}"
         if x + width + pen.px(24) + pen.width(words, "tick") > room:
             return      # a very small window; the coordinates remain
@@ -862,7 +886,8 @@ class Chart:
             lines += ["Wingman", f"Hears {which} jammer on bearing {symbols.compass(reading.wing.bearing):03d}°",
                       f"Off its own estimate by {say_distance(off, self.unit)}"]
         elif near := [k for k in self.visible_jammers(reading) if np.linalg.norm(point - reading.jammers[k]) < grab]:
-            lines += ["Jammer", f"{sim.config.radio.jammer_eirp_dbm:.0f} dBm, {sim.config.radio.jammer_kind}"
+            radio = sim.config.radio
+            lines += [self.words.thing.capitalize(), f"{transmitted_dbm(radio):.0f} dBm, {wording.signal(radio.jammer_kind)}"
                       if reading.active[near[0]] else "Dealt with, no longer sending"]
         elif len(reading.obstacles) and distance_to_rects(point, reading.obstacles).min() == 0:
             _, _, w, h = reading.obstacles[int(np.argmin(distance_to_rects(point, reading.obstacles)))]
@@ -870,7 +895,7 @@ class Chart:
         if self.is_surveyed(point):
             cell = np.clip(np.rint(point * (GRID_NODES - 1) / size), 0, GRID_NODES - 1).astype(int)
             level = self._heights.picture[cell[1], cell[0]]
-            lines.append(f"{abs(level):.0f} dB {'over' if level > 0 else 'under'} the GPS limit")
+            lines.append(wording.level(sim.config.radio.jammer_kind, level, the=True))
         else:
             lines.append("Not surveyed yet")
         lines.append(where)

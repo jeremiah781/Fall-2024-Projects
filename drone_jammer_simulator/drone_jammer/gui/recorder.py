@@ -9,6 +9,7 @@ import numpy as np
 import pygame
 
 from ..radio import jam_to_signal_limit
+from . import wording
 from .draw import polyline, stroke
 from .theme import mix
 
@@ -186,9 +187,10 @@ class Recorder:
             unit = (np.clip(level, LOW_DB, HIGH_DB) - LOW_DB) / (HIGH_DB - LOW_DB)
             return plot.bottom - unit * plot.height
         zero = round(to_y(0))
-        title = "Jamming at the drone, dB over GPS limit"
+        say = wording.of(self.sim.config.radio.jammer_kind)
+        title = say.trace
         if pen.width(title, "tick") > plot.width + pen.px(24):     # a narrow strip
-            title = "Jamming, dB over GPS limit"
+            title = say.short_trace
         pen.text(target, title, (plot.x, plot.y - pen.height("tick") - pen.px(5)), "tick", theme.ink)
         for level in (-20, 0, 20, 40):
             y = round(to_y(level))

@@ -337,3 +337,26 @@ def test_a_wingman_in_the_environment():
     assert info["wing_bearing"] == pair.sim.wing.finder.bearing and 0 <= info["wing_bearing"] < 2 * np.pi
     with pytest.raises(ValueError, match="drones must be 1 or 2"):
         DroneJammerEnv(drones=3)
+
+
+def test_a_spoofer_keeps_every_shape_and_shows_the_agent_the_lie():
+    plain = DroneJammerEnv(spectrogram=False)
+    assert plain.reset(seed=1)[1]["spoofed"] is False
+
+    def hover(**options):
+        """Three seconds on the spot, 150 m from the spoofer: well within its reach."""
+        env = DroneJammerEnv(jammer_kind="spoof", reveal_state=False, spectrogram=False, **options)
+        assert env.observation_space == plain.observation_space and env.action_space == plain.action_space
+        env.reset(seed=1)
+        env.sim.jammer = env.sim.position + [150.0, 0.0]
+        for k in range(100):
+            observation, _, _, _, info = env.step(k % 2)        # up and down
+        return env, observation, info
+    env, observation, info = hover(spoof_check=False)
+    assert info["spoofed"] and info["gps"] == "locked" and info["fix_error"] > 20       # GPS claims to be fine
+    assert np.allclose(observation[:2] * 1000, env.sim.navigator.estimate, atol=0.01)
+    assert np.linalg.norm(observation[:2] * 1000 - info["drone_pos"]) == pytest.approx(info["fix_error"], abs=0.01)
+    assert not observation[2:4].any()
+    env, observation, info = hover()
+    assert info["spoofed"] and info["gps"] == "spoofed" and info["fix_error"] < 20      # the drone has seen through it
+    assert env.config.radio.spoof_check and not DroneJammerEnv(spoof_check=False).config.radio.spoof_check

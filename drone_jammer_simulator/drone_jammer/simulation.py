@@ -14,7 +14,7 @@ from .config import PRESETS, Config
 from .field import SILENCE_DBM, InterferenceField, add_dbm, weather_loss_db
 from .geometry import clear_distance, distance_to_rects, gap_to, path_blocked, rects_overlap
 from .navigation import Autopilot, DirectionFinder, Navigator
-from .radio import TelemetryFrame, TelemetryLink, effective_cn0
+from .radio import TelemetryFrame, TelemetryLink, effective_cn0, finder_noise_dbm, spoofed_cn0
 from .weather import Weather
 
 FLYING, CAPTURED, NO_ENERGY, NO_TIME = "flying", "captured", "battery empty", "out of time"
@@ -65,6 +65,7 @@ class Reading:
     jammers: np.ndarray             # where each one is
     active: np.ndarray              # which of them are still sending
     event: str = ""
+    spoofed: bool = False           # the receiver follows a fake signal, whether the drone knows or not
     wing: WingReading | None = None     # the second drone, if there is one
 
     def jam_to_signal(self, gps_rx_dbm: float) -> float:
@@ -94,11 +95,11 @@ class Wingman:
     nothing here draws from the generator of the mission.
     """
 
-    def __init__(self, position, rng: np.random.Generator, axis: float):
+    def __init__(self, position, rng: np.random.Generator, sensors: np.random.Generator, axis: float):
         self.position = np.array(position, dtype=float)
         self.velocity, self.command = np.zeros(2), np.zeros(2)
         self.rng = rng
-        self.navigator, self.finder, self.pilot = Navigator(self.position, rng), DirectionFinder(rng), Autopilot()
+        self.navigator, self.finder, self.pilot = Navigator(self.position, rng, sensors), DirectionFinder(rng), Autopilot()
         self.axis = axis                    # rad, the lead's bearing as the formation follows it
         self.side = 1.0                     # 1 flies on the left of that bearing, -1 on the right
         self.steered = 0.0                  # s, when it last chose its course
@@ -149,7 +150,7 @@ class Simulation:
         self.finds: list[Find] = []
         self._closest = np.full(len(spots), np.inf)     # m, nearest the drone came to each
         self._found_on_the_way = 0.0        # m by which the next jammer is further than the one just found
-        self.navigator = Navigator(self.position, rng)
+        self.navigator = Navigator(self.position, rng, np.random.default_rng((self.frame_seed, 11)))
         self.finder = DirectionFinder(rng)
         self.autopilot, self.courier = Autopilot(), Autopilot()     # one hunts, one flies to points
         self.time, self.distance_flown, self.collisions = 0.0, 0.0, 0
@@ -410,9 +411,9 @@ class Simulation:
         blend = 1.0 if world.response_time <= 0 else 1 - math.exp(-dt / world.response_time)
         drone.velocity += (command - drone.velocity) * blend
 
-        # With GPS the flight controller cancels most of the wind; without it, it cannot
-        # tell that the ground is sliding past.
-        held = 0.05 if drone.navigator.status != "lost" else 0.35
+        # With GPS the flight controller cancels most of the wind; without it, or once it
+        # no longer believes it, it cannot tell that the ground is sliding past.
+        held = 0.35 if drone.navigator.status in ("lost", "spoofed") else 0.05
         drift = held * self.weather.wind
         shake = 0.6 * self.weather.now["turbulence_intensity"] * math.sqrt(0.1 / dt)
         drift = drift + drone.rng.normal(0, shake, 2)       # the same wander at any step length
@@ -469,7 +470,9 @@ class Simulation:
 
     def _launch_wingman(self) -> Wingman:
         """It starts beside the lead on the side with more room: at its station if that is free, else closer in."""
-        wing = self.wing = Wingman(self.position, np.random.default_rng((self.frame_seed, 2)), self.finder.bearing)
+        wing = self.wing = Wingman(self.position, np.random.default_rng((self.frame_seed, 2)),
+                                   np.random.default_rng((self.frame_seed, 12)), self.finder.bearing)
+        wing.navigator.led_like(self.navigator)
         free = 2 * self.config.world.drone_radius
         for part in (1.0, 0.8, 0.6, 0.4, 0.2):      # obstacles keep 40 m from the start, so the last is free
             room, wing.side = max((self._room(self._abeam(side, part * self.wing_span)), side) for side in (-1.0, 1.0))
@@ -576,16 +579,24 @@ class Simulation:
         drone._fading = keep * drone._fading + math.sqrt(1 - keep ** 2) * drone.rng.normal(0, 1, 2)
         direct = 10 ** ((12 if wall < 3 else 2) / 20)
         envelope = math.hypot(direct + drone._fading[0], drone._fading[1]) / math.sqrt(direct ** 2 + 2)
-        mean = level if len(heard) == 1 else float(add_dbm([jammer[1] for jammer in heard]))
+        fake = radio.jammer_kind == "spoof"
+        # Jammers add up.  Of several fake signals the receiver can follow one, the strongest.
+        mean = level if len(heard) == 1 or fake else float(add_dbm([jammer[1] for jammer in heard]))
         drone.jammer_dbm = mean + 20 * math.log10(max(envelope, 0.05))
-        drone.navigator.update(drone.position, velocity, float(effective_cn0(drone.jammer_dbm, radio)),
-                               self.weather.now["fog_density"], radio, dt)
-        drone.cn0 = drone.navigator.cn0
+        navigator = drone.navigator
+        if fake:
+            navigator.hear_fake(drone.jammer_dbm - radio.gps_rx_dbm, radio.spoof_pull, dt)
+        elif navigator.spoofed:             # the transmitter was changed in mid-flight
+            navigator.forget_fake()
+        # A fake that is not followed is one more signal under the noise.  One that is
+        # followed drowns nothing: the receiver reads it as GPS, and as better than GPS.
+        cn0 = spoofed_cn0(drone.jammer_dbm, radio) if navigator.spoofed else float(effective_cn0(drone.jammer_dbm, radio))
+        navigator.update(drone.position, velocity, cn0, self.weather.now["fog_density"], radio, dt)
+        drone.cn0 = navigator.cn0
         drone.loudest = int(loudest)        # the jammer the direction finder points at
         gap = self.jammers[loudest] - drone.position
         self.distance = self._nearest()[1]
-        drone.finder.update(math.atan2(gap[1], gap[0]), drone.jammer_dbm, wall,
-                            radio.noise_dbm_hz + 54, dt)
+        drone.finder.update(math.atan2(gap[1], gap[0]), drone.jammer_dbm, wall, finder_noise_dbm(radio), dt)
 
     def score(self) -> float:
         """The reward an agent would have collected for this flight so far."""
@@ -611,7 +622,7 @@ class Simulation:
             weather=dict(self.weather.now), weather_state=self.weather.state,
             hour=self.weather.hour, obstacle_velocity=self.obstacle_velocity.copy(),
             jammers=self.jammers.copy(), active=self.active.copy(), event=self.event,
-            wing=None if self.wing is None else self.wing.reading())
+            spoofed=self.navigator.spoofed, wing=None if self.wing is None else self.wing.reading())
         return self.last_reading
 
     def telemetry(self, reading: Reading) -> TelemetryFrame:

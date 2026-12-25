@@ -964,3 +964,139 @@ def test_a_gif_of_two_drones(tmp_path):
     main([str(path), "--gif", str(tmp_path / "two.gif")])
     with Image.open(tmp_path / "two.gif") as gif:
         assert gif.n_frames > 20
+
+
+# -- a spoofer ---------------------------------------------------------------------------
+def spoof(app, check=False, hunt=False):
+    """Mission 5 again, which begins within reach of the transmitter, now sending fake GPS."""
+    radio = app.sim.config.radio
+    radio.jammer_kind, radio.spoof_check = "spoof", check
+    app.fly_mission(5, hunt)
+
+
+def test_setup_offers_fake_gps(app):
+    app.tab = "Setup"
+    click(app, places(app)[("kind", "Fake GPS")].center)
+    assert app.sim.config.radio.jammer_kind == "spoof"
+    press(app, pygame.K_j)
+    assert app.sim.config.radio.jammer_kind == "sweep" and app._notice == "The jammer now sends a sweep."
+    for _ in range(3):
+        press(app, pygame.K_j)
+    assert app.sim.config.radio.jammer_kind == "spoof" and app._notice == "The spoofer now sends fake GPS."
+    app.set_jammers(2)
+    assert app._notice == "2 spoofers to find, one after the other." and len(app.sim.jammers) == 2
+    pass_time(app, 2, draw=True)
+
+
+def test_a_fooled_drone_rules_its_lines_from_the_wrong_place(app):
+    spoof(app)
+    app.toggle_autopilot()
+    pass_time(app, 10)
+    press(app, pygame.K_o)
+    origin, sim = app.session.bearings[0][0], app.sim
+    assert np.array_equal(origin, sim.navigator.estimate) and np.linalg.norm(origin - sim.position) == pytest.approx(30, abs=4)
+    assert np.linalg.norm(sim.telemetry(sim.reading()).position - sim.navigator.estimate) < 0.1     # and reports that place
+    spoof(app, check=True)
+    app.toggle_autopilot()
+    pass_time(app, 10)
+    press(app, pygame.K_o)
+    assert np.linalg.norm(app.session.bearings[0][0] - app.sim.position) < 12 and app.sim.navigator.status == "spoofed"
+
+
+def test_the_debrief_of_a_spoofed_hunt_says_how_far_the_drone_was_led(app):
+    for check, ending in ((False, " astray, and it never noticed."), (True, " astray before it noticed.")):
+        spoof(app, check, hunt=True)
+        pass_time(app, 8)
+        press(app, pygame.K_o)
+        app.place_mark(app.sim.jammer)
+        app.report()
+        debrief = app.session.debrief
+        assert "bearing line passed" in debrief[1] and debrief[1].endswith("from the spoofer. A second gives a crossing.")
+        assert debrief[-1].startswith("Fake GPS led the drone up to ") and debrief[-1].endswith(ending)
+        led = float(debrief[-1].split()[7])
+        assert (led < 12) if check else (18 < led < 26)
+        assert app.result_text().startswith("Drone and jammer, mission 5, a hunt: reported it 0 m off")
+        app.draw()
+
+
+def test_the_spoof_check_is_kept_with_the_other_settings(home):
+    app = App(Simulation(seed=5), size=(1000, 700), remember=True)
+    app.lesson.finish()
+    app.set_waveform("spoof")
+    app.set_spoof_check(False)
+    radio = app.sim.config.radio
+    assert not radio.spoof_check and app._notice == "The drone believes whatever GPS says."
+    pass_time(app, 3)
+    assert not Flight.load(app.save_flight()).sim.config.radio.spoof_check
+    app._save_preferences()
+    app.close()
+    stored = json.loads((home / "preferences.json").read_text())["mission"]
+    assert (stored["jammer_kind"], stored["spoof_check"]) == ("spoof", False)
+    app = App(Simulation(seed=6), remember=True)
+    radio = app.sim.config.radio
+    assert (radio.jammer_kind, radio.spoof_check) == ("spoof", False)
+    app.fly_daily()                                         # the same for everyone: a jammer, and a drone that checks
+    assert radio.jammer_kind == "sweep" and radio.spoof_check
+    app.new_mission(7)                                      # and then the user's own settings again
+    assert (radio.jammer_kind, radio.spoof_check) == ("spoof", False)
+    app.set_spoof_check(True)
+    assert radio.spoof_check and app._notice == "The drone checks GPS against its motion sensors."
+    app.close()
+    (home / "preferences.json").write_text(json.dumps({"mission": {"spoof_check": "no", "jammer_kind": "spoof"}}))
+    app = App(Simulation(seed=6), remember=True)
+    assert app.sim.config.radio.spoof_check and app.sim.config.radio.jammer_kind == "spoof"
+    app.close()
+
+
+def test_the_warning_sounds_when_the_drone_stops_believing_gps(monkeypatch):
+    played = []
+    sounds = sound.Sounds(0.5)
+    if not sounds.available:
+        pytest.skip("no sound device, not even a dummy one")
+    monkeypatch.setattr(sounds, "_play", played.append)
+    sounds.listen(1.0, -30.0, "locked")             # a fake that it believes is nothing to warn of
+    sounds.listen(2.0, -30.0, "spoofed")
+    sounds.listen(3.0, -30.0, "lost")               # still without a position from the satellites
+    sounds.listen(4.0, -30.0, "locked")
+    assert played == [sounds._lost, sounds._back]
+    sounds.close()
+
+
+def test_the_kept_pictures_follow_what_the_transmitter_sends(app):
+    """The strip, the column and the margins of the chart come from pictures: each has to notice."""
+    app.sim.weather.set_state("Sunny")
+    app.tab = "Legend"
+    pass_time(app, 2, draw=True)
+    app.paused = True
+    chart, parts = app.chart.rect, {}
+    parts["strip"] = (slice(None), slice(app.strip_rect.top, None))
+    parts["key"] = (slice(chart.left, chart.right), slice(chart.bottom + 12, app.strip_rect.top))
+    parts["column"] = (slice(app.column_rect.left, None), slice(app.column_rect.top, app.column_rect.bottom))
+
+    def pictures():
+        for _ in range(3):
+            app.draw()
+        kept = pygame.surfarray.array3d(app.window)
+        app.refresh()
+        app.draw()
+        fresh = pygame.surfarray.array3d(app.window)
+        assert all(np.array_equal(kept[part], fresh[part]) for part in parts.values())
+        return fresh
+    jammer = pictures()
+    app.set_waveform("spoof")
+    spoofer = pictures()
+    for name, part in parts.items():
+        assert not np.array_equal(jammer[part], spoofer[part]), name
+
+
+def test_comparing_counts_the_time_without_true_gps(app, monkeypatch):
+    from tests.test_gui import lettered
+    spoof(app)
+    app.toggle_autopilot()
+    pass_time(app, 6)
+    flight = app.this_flight()
+    assert flight.seconds_without_gps == pytest.approx(6, abs=0.3)
+    app.compare(flight)
+    app.tab = "Record"
+    words = lettered(app, monkeypatch)
+    assert "Without true GPS" in words and "6 s" in words and "Without GPS" not in words

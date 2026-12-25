@@ -19,9 +19,9 @@ import pygame
 from ..config import JAMMER_KINDS
 from ..flight import SUFFIX, Flight, FlightError
 from ..geometry import distance_to_rects
-from ..navigation import fix
+from ..navigation import SPOOFED, fix
 from ..simulation import CAPTURED, CLOSE_ENOUGH, FLYING, HALVING, REPORTED, STAND_OFF, Simulation
-from . import crash, preferences
+from . import crash, preferences, wording
 from .chart import Chart
 from .draw import Pen
 from .gamepad import Gamepad
@@ -346,7 +346,7 @@ class App:
             self._own_settings = preferences.mission_settings(self.sim)
         self.sim.config.world.jammers, self.sim.config.world.jammer_speed = 1, 0.0
         self.sim.config.world.drones = 1
-        self.sim.config.radio.jammer_kind = "sweep"
+        self.sim.config.radio.jammer_kind, self.sim.config.radio.spoof_check = "sweep", True
         self.sim.apply_preset("Custom")
         self.retune()
         self.fly_mission(daily_number(), hunt=True)
@@ -381,7 +381,8 @@ class App:
         if not self.over:
             how = f"in the air for {clock}"
         elif sim.status == CAPTURED:
-            how = f"flew onto the jammer in {clock}" if len(sim.jammers) == 1 else f"flew onto all {len(sim.jammers)} jammers in {clock}"
+            thing = self.chart.words.thing
+            how = f"flew onto the {thing} in {clock}" if len(sim.jammers) == 1 else f"flew onto all {len(sim.jammers)} {thing}s in {clock}"
         elif sim.status == REPORTED:
             how = f"reported it {say_distance(sim.guess_error, unit)} off in {clock}"
         else:
@@ -409,6 +410,7 @@ class App:
     def _debrief(self) -> list[str]:
         """What a finished hunt can teach: where the points went, and how good the bearing lines were."""
         sim, unit, log = self._home.sim, self.chart.unit, self._home.bearing_log
+        thing = wording.of(sim.config.radio.jammer_kind).thing
         limit, share = sim.config.world.mission_time_limit, 100 / len(sim.jammers)
         mark = clock = close = 0.0
         for find in sim.finds:      # the three things that cost points, in the order the score applies them
@@ -418,7 +420,7 @@ class App:
             clock += share * by_error * (1 - by_time)
             close += share * by_error * by_time * (1 - by_closeness)
         missing = share * int(sim.active.sum())
-        not_found = "the jammer not found" if len(sim.jammers) == 1 else "jammers not found"
+        not_found = f"the {thing} not found" if len(sim.jammers) == 1 else f"{thing}s not found"
         losses = [f"{name} {points:.0f}" for name, points in (("the mark", mark), ("the clock", clock), ("coming close", close),
                                                               (not_found, missing)) if points >= 0.5]
         lines = [f"Points lost: {', '.join(losses)}." if losses else "No points lost: a perfect hunt."]
@@ -426,25 +428,31 @@ class App:
         if not log:
             lines.append("No bearing lines were drawn. O rules one along the lobe.")
         elif len(log) == 1:
-            lines.append(f"The one bearing line passed {misses[0]} from the jammer. A second gives a crossing.")
+            lines.append(f"The one bearing line passed {misses[0]} from the {thing}. A second gives a crossing.")
         else:
             crossing = abs((log[-1][1] - log[-2][1] + math.pi / 2) % math.pi - math.pi / 2)
             (origin, angle, when, place), (other_origin, other_angle, other_when, other_place) = log[-2:]
-            # Two drones rule a pair at one moment: if both heard the same jammer, the crossing is a fix.
+            # Two drones rule a pair at one moment: if both heard the same transmitter, the crossing is a fix.
             pair = when == other_when and np.array_equal(place, other_place)
             where = fix(origin, angle, other_origin, other_angle, sim.config.world.size) if pair else None
             missed = sim.guess_error > CLOSE_ENOUGH
             if where is not None:
                 off = say_distance(float(np.linalg.norm(where - place)), unit)
-                lines.append(f"The last two bearing lines, ruled at the same moment, crossed {off} from the jammer.")
+                lines.append(f"The last two bearing lines, ruled at the same moment, crossed {off} from the {thing}.")
                 if len(log) == 2 and missed:        # side by side, the two drones never cross at a wide angle
                     lines.append("A second pair from another place crosses the first at a wide angle "
-                                 "and pins the jammer down.")
+                                 f"and pins the {thing} down.")
             else:
-                lines.append(f"The last two bearing lines passed {misses[-2]} and {misses[-1]} from the jammer, "
+                lines.append(f"The last two bearing lines passed {misses[-2]} and {misses[-1]} from the {thing}, "
                              f"crossing at {math.degrees(crossing):.0f}°.")
                 if math.degrees(crossing) < 40 and missed:
-                    lines.append("Lines that cross at a wide angle pin a jammer down better: aim for 60° or more.")
+                    lines.append(f"Lines that cross at a wide angle pin a {thing} down better: aim for 60° or more.")
+        # A fake that was believed moved the starting point of every line ruled meanwhile.
+        fooled = [r.fix_error for r in self._home.recorder.readings if r.spoofed and r.gps != SPOOFED]
+        if fooled:
+            noticed = any(r.gps == SPOOFED for r in self._home.recorder.readings)
+            lines.append(f"Fake GPS led the drone up to {say_distance(max(fooled), unit)} astray"
+                         f"{' before it noticed.' if noticed else ', and it never noticed.'}")
         return lines
 
     def set_jammers(self, count: int) -> None:
@@ -452,7 +460,8 @@ class App:
         self.close_flight()
         self.sim.config.world.jammers = count
         self.new_mission(self.sim.number)
-        self.say("One jammer to find." if count == 1 else f"{count} jammers to find, one after the other.", 5)
+        thing = self.chart.words.thing
+        self.say(f"One {thing} to find." if count == 1 else f"{count} {thing}s to find, one after the other.", 5)
 
     def set_drones(self, count: int) -> None:
         """One drone or two, from the start of this same mission."""
@@ -504,7 +513,8 @@ class App:
         self.new_mission()
         if on and self.rival:
             self.stop_comparing()
-        self.say("Find the jammer. The magenta lobe points at it." if on else "The jammer is on the chart again.", 6)
+        thing = self.chart.words.thing
+        self.say(f"Find the {thing}. The magenta lobe points at it." if on else f"The {thing} is on the chart again.", 6)
 
     def fly_to(self, point, then: bool = False) -> None:
         """Send the drone to a point; ``then`` adds it to the end of the route instead."""
@@ -564,7 +574,7 @@ class App:
         """End the hunt with the mark as the answer."""
         if self.session.hunt and self.flying:
             if self.session.mark is None:
-                self.say("Right-click where you think the jammer is, then report.")
+                self.say(f"Right-click where you think the {self.chart.words.thing} is, then report.")
                 return
             self.sim.report(self.session.mark)
             self._record()
@@ -761,6 +771,11 @@ class App:
     def set_waveform(self, kind: str) -> None:
         self.sim.config.radio.jammer_kind = kind
         self._frame_key = None
+
+    def set_spoof_check(self, on: bool) -> None:
+        """Let the drone compare GPS with its motion sensors, or believe GPS whatever it says."""
+        self.sim.config.radio.spoof_check = bool(on)
+        self.say("The drone checks GPS against its motion sensors." if on else "The drone believes whatever GPS says.", 5)
 
     def set_theme(self, name: str) -> None:
         self.theme = get_theme(name)
@@ -1020,8 +1035,7 @@ class App:
         elif key == pygame.K_j:
             kinds = JAMMER_KINDS
             self.set_waveform(kinds[(kinds.index(self.sim.config.radio.jammer_kind) + 1) % len(kinds)])
-            self.say(f"The jammer now sends {'a ' if self.sim.config.radio.jammer_kind != 'noise' else ''}"
-                     f"{self.sim.config.radio.jammer_kind}.")
+            self.say(f"The {self.chart.words.thing} now sends {wording.signal(self.sim.config.radio.jammer_kind, article=True)}.")
         elif key in (pygame.K_COMMA, pygame.K_PERIOD):
             at = SPEEDS.index(self.speed) + (1 if key == pygame.K_PERIOD else -1)
             self.speed = SPEEDS[min(max(at, 0), len(SPEEDS) - 1)]
@@ -1237,7 +1251,7 @@ class App:
         # A little more than the column: axis labels of the receiver stand in its margin.
         rect, ui = self.column_rect.inflate(self.pen.px(48), self.pen.px(8)).clip(target.get_rect()), self.ui
         key = (id(steady), id(frame), id(self._mission), self.tab, self.theme.name, self.pen.scale, tuple(rect),
-               int(5 * self.now))           # and five times a second in any case
+               self.sim.config.radio.jammer_kind, int(5 * self.now))       # and five times a second in any case
         if key != self._column_key or self._in_use(rect) or rect.width < 1:
             first = len(ui.shown_now)
             self.panel.draw(target, self.column_rect, steady, frame)
@@ -1252,7 +1266,8 @@ class App:
         """The flight recorder, drawn afresh when a reading was added or the mouse is on it."""
         rect, ui, recorder = self.strip_rect.clip(target.get_rect()), self.ui, self.recorder
         key = (len(recorder.readings), recorder.cursor, recorder.playing, self.speed, id(self._mission), id(self.rival),
-               self.sim.number, self.theme.name, self.pen.scale, tuple(rect), self.over, int(5 * self.now))
+               self.sim.number, self.theme.name, self.pen.scale, tuple(rect), self.over,
+               self.sim.config.radio.jammer_kind, int(5 * self.now))
         if key != self._strip_key or self._in_use(rect) or rect.width < 1:
             first = len(ui.shown_now)
             speed = recorder.draw(target, self.strip_rect, self.edges, ui,

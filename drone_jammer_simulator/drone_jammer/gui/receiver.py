@@ -12,6 +12,8 @@ import pygame
 from scipy.interpolate import CubicSpline
 from scipy.ndimage import gaussian_filter
 
+from ..navigation import SPOOFED
+from . import wording
 from .draw import Pen, polygon, polyline, stroke, to_surface
 from .theme import ramp
 from .units import format_distance, say_distance
@@ -67,8 +69,8 @@ class ReceiverPanel:
     def _draw_title(self, target, rect) -> None:
         theme, pen = self.theme, self.pen
         title = pen.text(target, "Telemetry band", (self.plot.x, rect.y), "strong", theme.ink)
-        pen.text(target, f"with the jammer's {self.link.radio.jammer_kind}", (title.right + pen.px(6), rect.y), "body",
-                 theme.jam)
+        kind = self.link.radio.jammer_kind
+        pen.text(target, wording.of(kind).band.format(kind=kind), (title.right + pen.px(6), rect.y), "body", theme.jam)
         note = "Darker is stronger" if not theme.dark else "Brighter is stronger"
         if self.ridges:
             note = "Oldest at the back"
@@ -204,18 +206,21 @@ class ReceiverPanel:
             gap = min(pen.px(10), max(b - value.right - pen.width(note, "note"), 2))
             pen.text(target, pen.fit(note, "note", b - value.right - gap), (value.right + gap, y + pen.px(8)),
                      "note", theme.quiet)
-        self._draw_verdict(target, (plot.x, y + pen.px(32)), frame)
+        self._draw_verdict(target, (plot.x, y + pen.px(32)), frame, reading)
 
-    def _draw_verdict(self, target, at, frame) -> None:
+    def _draw_verdict(self, target, at, frame, reading) -> None:
         theme, pen = self.theme, self.pen
         errors, miss = frame.bit_errors, float(np.linalg.norm(frame.position - self.link.decode(frame.sent)))
-        if errors == 0:
+        fooled = reading.spoofed and reading.gps != SPOOFED     # the drone reports where the fake says it is
+        if errors == 0 and fooled:
+            text = f"Every bit arrives, but the position is fake: {say_distance(reading.fix_error, self.unit)} off."
+        elif errors == 0:
             text = "The ground station reads this report correctly."
         else:
             distance = say_distance(miss, self.unit) if miss >= 1 else "less than a metre"
             text = (f"{errors} bits flipped, which move the report by {distance}." if errors > 1
                     else f"1 bit flipped, which moves the report by {distance}.")
-        pen.text(target, pen.fit(text, "note", self.plot.width), at, "note", theme.jam if errors else theme.quiet)
+        pen.text(target, pen.fit(text, "note", self.plot.width), at, "note", theme.jam if errors or fooled else theme.quiet)
 
     def _draw_probe(self, target, frame, cursor) -> None:
         """Crosshair that runs through the spectrogram and the bits below it."""

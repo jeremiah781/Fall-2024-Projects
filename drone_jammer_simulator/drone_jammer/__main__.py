@@ -19,7 +19,10 @@ def parse(arguments=None) -> argparse.Namespace:
     parser.add_argument("--compare", type=Path, metavar="FLIGHT", help="show this flight on the same map")
     parser.add_argument("--gif", type=Path, metavar="FILE", help="write the saved flight to a GIF and leave")
     parser.add_argument("--preset", choices=[name.lower() for name in PRESETS], help="difficulty to start with")
-    parser.add_argument("--jammer", choices=JAMMER_KINDS, help="jammer waveform (default: sweep)")
+    parser.add_argument("--jammer", choices=JAMMER_KINDS,
+                        help="what the jammer sends (default: sweep); spoof is fake GPS, which does not jam but lies")
+    parser.add_argument("--no-spoof-check", action="store_true",
+                        help="the drone believes GPS even when its motion sensors say otherwise")
     parser.add_argument("--drones", type=int, choices=(1, 2), help="2 adds a wingman that takes bearings of its own")
     parser.add_argument("--theme", choices=("day", "night", "high_contrast"), help="default: the one used last")
     parser.add_argument("--unit", choices=("m", "km", "ft", "NM"), help="for distances, default: the one used last")
@@ -68,6 +71,8 @@ def main(arguments=None) -> None:
         config.radio.jammer_kind = options.jammer
     if options.drones:
         config.world.drones = options.drones
+    if options.no_spoof_check:
+        config.radio.spoof_check = False
     number = options.mission
     if number is None and racing:
         number = rival.sim.number
@@ -79,7 +84,7 @@ def main(arguments=None) -> None:
     app = App(sim, theme=options.theme, fullscreen=options.fullscreen, compact=options.compact,
               hunt=True if options.hunt else rival.hunt if racing else None,
               text_size=options.text_size.capitalize() if options.text_size else None,
-              remember=not (options.preset or options.jammer or options.drones or racing))
+              remember=not (options.preset or options.jammer or options.no_spoof_check or options.drones or racing))
     if options.unit:
         app.chart.unit = options.unit
     if flight or rival or options.daily or options.hunt or options.mission is not None:
