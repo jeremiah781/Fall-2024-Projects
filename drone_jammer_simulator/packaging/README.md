@@ -22,15 +22,15 @@ The app is then in `dist`:
 
 On Linux and Windows the program needs the `_internal` folder beside it, so move and pack the folder as a whole.
 
-`check_app.py` starts the app without a screen. The app must still be running after ten seconds, and it must make a GIF by starting itself, as the window does for `Ctrl+G`. On Linux and macOS it must also close when asked and leave its preferences behind.
+`check_app.py` starts the app without a screen. The app must fly, which it shows by keeping its flight safe on disk within half a minute, and it must make a GIF by starting itself, as the window does for `Ctrl+G`. On Linux and macOS it must also close when asked and leave its preferences behind.
 
 ## What to expect
 
 Built on Linux with Python 3.13, the folder is 196 MB, or 73 MB as a `.tar.gz`. SciPy and NumPy are more than half of it. The app starts in about a second, as fast as `python -m drone_jammer`.
 
-The Linux app needs a system at least as new as the one it was built on. The apps are not signed, so Windows and macOS warn before they open one for the first time.
+The Linux app needs a system at least as new as the one it was built on; GitHub builds it on Ubuntu 22.04. The apps are not signed, so Windows and macOS warn before they open one for the first time.
 
-So far only the Linux app has been started. The Windows and macOS apps come from the same recipe and are untested.
+GitHub builds the three apps and runs `check_app.py` on each. Nobody has yet opened the Windows or the macOS app by hand.
 
 ## Files
 
