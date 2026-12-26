@@ -450,6 +450,13 @@ def test_skipping_gives_back_the_users_own_settings_and_game(newcomer, home):
     again.close()
 
 
+def test_leaving_the_first_hunt_for_todays_map_gives_the_settings_back(newcomer):
+    app = newcomer
+    app.new_mission(daily_number())                     # today's number typed into the box
+    assert not app.lesson.running and app.sim.number == daily_number() and not app.is_daily
+    assert settings(app) == (9.0, 2, "noise", False, False, 1.0) and app._own_settings is None
+
+
 WAYS_OUT = {
     "N": lambda app: press(app, pygame.K_n),
     "New mission": lambda app: click(app, places(app)["new"].center),

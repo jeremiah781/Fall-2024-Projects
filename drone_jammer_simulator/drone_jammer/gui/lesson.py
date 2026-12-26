@@ -188,7 +188,7 @@ class Lesson:
             what = "These two lines do not cross." if self._met is None else "Too close to the first line."
             how = "Fly further to the side and rule another."
         words = f"{what} {how}".format(where="on the right" if beside else "below the map")
-        return words, f"{self.step + 1} of {len(STEPS)}", (("lesson skip", "Skip the lesson", False),)
+        return words, f"{self.step + 1} of {len(STEPS)}", (("lesson skip", "Skip the first hunt", False),)
 
     def _closing(self, app) -> tuple:
         """The score, and what it means in one sentence."""
@@ -236,9 +236,9 @@ class Lesson:
         elif pressed == "lesson again":
             app.fly_lesson()
         elif pressed == "lesson hunt":
-            self._go_on(app, True, "Find the jammer. The magenta lobe points at it.")
+            self._go_on(app, True, "Find the {things}. The magenta lobe points at {it}.")
         elif pressed == "lesson free":
-            self._go_on(app, False, "The autopilot flies to the jammer. Click the map to fly yourself.")
+            self._go_on(app, False, "The autopilot flies to the {things}. Click the map to fly yourself.")
 
     def skip(self, app) -> None:
         """Out of the lesson, into the mission that would have come without it."""
@@ -248,7 +248,9 @@ class Lesson:
         """The lesson is over, and an ordinary mission begins as a hunt or not."""
         self.game = hunt
         app.new_mission()
-        app.say(words, 7)
+        thing, several = app.chart.words.thing, len(app.sim.jammers) > 1      # the user's own settings are back by now
+        app.say(words.format(things=f"{len(app.sim.jammers)} {thing}s" if several else thing,
+                             it="the loudest" if several else "it"), 7)
 
     @staticmethod
     def _ring(target, app, at, radius: int) -> None:

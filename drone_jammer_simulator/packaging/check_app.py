@@ -37,7 +37,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         home, gif = Path(folder, "home"), Path(folder, "check.gif")
         home.mkdir()
-        # A first start waits for the user to read its notes; this one should fly at once.
+        # A first start begins with the guided first hunt, in which the user flies; this one should fly at once.
         (home / "preferences.json").write_text(json.dumps({"tips_seen": True}), encoding="utf-8")
         quiet = {**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy", "DRONE_JAMMER_HOME": str(home)}
         window = subprocess.Popen([program], env=quiet)

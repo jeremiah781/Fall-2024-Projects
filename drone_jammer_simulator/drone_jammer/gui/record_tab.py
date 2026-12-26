@@ -113,7 +113,7 @@ class RecordTab:
             pair = ", two drones" if entry.drones > 1 else ""
             return (f"Mission {entry.mission} on {say_when(entry.when)}: score {whole(entry.score)}, "
                     f"{self._result(entry).lower()}{pair}.")
-        return None if all(e.found for e in shown) else "Hollow dots: the jammer was not found." if over else None
+        return None if all(e.found for e in shown) else "Hollow dots: not found." if over else None
 
     def _result(self, entry) -> str:
         if entry.outcome == "reported":
@@ -237,7 +237,7 @@ class RecordTab:
         if not flight.same_map(app.sim):
             app.fly_mission(entry.mission, flight.hunt)
             if not flight.same_map(app.sim):
-                app.say("That flight was flown with other settings: a field of another size, or other jammers.", 7)
+                app.say("That flight was flown with other settings: a field of another size, or something else to find.", 7)
                 return
             app.say(f"Mission {entry.mission}, against the flight of {say_when(entry.when)}.", 6)
         app.compare(flight)

@@ -919,6 +919,107 @@ def test_todays_hunt_keeps_its_settings(app):
     assert app.is_daily
 
 
+def test_todays_map_with_other_settings_is_not_todays_hunt(app):
+    app.set_hunt(True)
+    app.set_waveform("spoof")
+    app.new_mission(daily_number())                     # the number typed into the box, as for a friend's mission
+    assert app.sim.number == daily_number() and app.session.hunt and not app.is_daily
+    assert app.sim.config.radio.jammer_kind == "spoof" and "hunt of" not in app.result_text()
+    app.tab = "Setup"
+    assert ("kind", "Noise") in places(app)             # nothing is locked: the settings are the user's own
+    app.fly_daily()
+    assert app.is_daily and app.sim.config.radio.jammer_kind == "sweep" and "hunt of" in app.result_text()
+    app.new_mission(7)                                  # another mission brings the user's own settings back
+    app.fly_mission(daily_number(), True)               # and the record's "Fly it again" flies the map with those
+    assert not app.is_daily and app.sim.config.radio.jammer_kind == "spoof"
+
+
+def test_a_second_try_at_todays_hunt_is_called_practice(app):
+    app.fly_daily()
+    app.place_mark(app.sim.jammer)
+    app.report()
+    assert "hunt of" in app.result_text() and "practice" not in app.result_text()
+    app.fly_daily()
+    assert app.is_daily and ", a practice try:" in app.result_text()
+    press(app, pygame.K_z)                              # the same again is still today's hunt, and still practice
+    assert app.is_daily and ", a practice try:" in app.result_text() and app.sim.preset == "Custom"
+
+
+def test_the_result_line_names_every_report(app):
+    import re
+    app.set_hunt(True)
+    app.set_jammers(2)
+    for _ in range(2):
+        left = app.sim.jammers[int(np.flatnonzero(app.sim.active)[0])]
+        app.place_mark(left + [0.0, 30.0])
+        app.report()
+    assert re.search(r"dealt with 2 jammers \(\d+ m, \d+ m\) in 0:0\d", app.result_text()), app.result_text()
+
+
+def test_todays_hunt_keeps_its_weather(app):
+    app.fly_daily()
+    app.tab = "Weather"
+    before = app.sim.weather.state
+    assert not [name for name in places(app) if name in (("sky", "Stormy"), "Stormy")]
+    shown = set(places(app))
+    app.new_mission(7)
+    assert shown < set(places(app))                     # in an ordinary mission the tab has its controls again
+    assert app.sim.weather.state == before or app.sim.weather.automatic
+
+
+def test_a_spoofer_is_never_called_a_jammer_by_the_newer_parts(app, monkeypatch):
+    from tests.test_gui import lettered
+    app.set_waveform("spoof")
+    app.set_drones(2)
+    app.set_hunt(True)
+    words = []
+    monkeypatch.setattr(app.chart, "note", lambda target, lines, at: words.extend(lines))
+    app.cursor = tuple(int(v) for v in app.chart.to_screen(app.sim.wing.position))
+    app.draw()
+    assert any(line.startswith("Hears the spoofer on bearing") for line in words)
+    app.lesson._go_on(app, True, "Find the {things}. The magenta lobe points at {it}.")
+    assert app._notice == "Find the spoofer. The magenta lobe points at it."
+    app.sim.config.world.jammers = 3
+    app.lesson._go_on(app, False, "The autopilot flies to the {things}. Click the map to fly yourself.")
+    assert app._notice == "The autopilot flies to the 3 spoofers. Click the map to fly yourself."
+    app.set_jammers(1)
+    app.set_hunt(True)
+    app.tab = "Legend"
+    assert not [text for text in lettered(app, monkeypatch) if "jammer" in text.lower()]
+
+
+def test_the_legend_explains_the_ring_when_there_are_two_drones(app, monkeypatch):
+    from tests.test_gui import lettered
+    app.tab, ring = "Legend", "Where both lines cross"
+    alone = lettered(app, monkeypatch)
+    assert ring not in alone and "Wingman, second drone" not in alone and "Bearing line" in alone
+    app.set_drones(2)
+    app.set_hunt(True)
+    assert {ring, "Wingman, second drone"} <= set(lettered(app, monkeypatch))
+    lead, wing = app.sim.navigator.estimate, app.sim.wing.navigator.estimate
+    ahead = (lead + wing) / 2 + 300 * np.array([lead[1] - wing[1], wing[0] - lead[0]]) / np.linalg.norm(wing - lead)
+    for drone in (app.sim, app.sim.wing):
+        gap = ahead - drone.navigator.estimate
+        drone.finder.bearing = math.atan2(gap[1], gap[0])
+    app.draw_bearing()
+    words = []
+    monkeypatch.setattr(app.chart, "note", lambda target, lines, at: words.extend(lines))
+    app.cursor = tuple(int(v) for v in app.chart.to_screen(app.session.fixes[0]))
+    app.draw()
+    assert words[0] == "Where the two drones' lines cross"
+
+
+def test_a_long_notice_runs_on_instead_of_being_cut(home, monkeypatch):
+    from tests.test_gui import lettered
+    app = App(Simulation(seed=5), offscreen=True, size=(1000, 1300), text_size="Largest")
+    words = "The last two bearing lines, ruled at the same moment, crossed 191 m from the spoofer."
+    app.say(words, 60)
+    shown = lettered(app, monkeypatch)
+    rows = [text for text in shown if text and words.startswith(text) or text in words and len(text) > 12]
+    assert len(rows) >= 2 and " ".join(rows) == words and not any("…" in row for row in rows)
+    app.close()
+
+
 def test_setup_switches_the_check_of_gps(app):
     app.tab = "Setup"
     assert app.sim.config.radio.spoof_check

@@ -19,7 +19,7 @@ pip install -e .
 python -m drone_jammer
 ```
 
-The first time, the window takes you through a first hunt: five cards on the chart, and each waits until you have done what it says. *Skip the lesson* is on every card. In a free flight the autopilot flies until you click the map or touch an arrow key; `P` hands it back. `N` starts another mission.
+The first time, the window takes you through a first hunt: five cards on the chart, and each waits until you have done what it says. *Skip the first hunt* is on every card. In a free flight the autopilot flies until you click the map or touch an arrow key; `P` hands it back. `N` starts another mission.
 
 | Option | What it does |
 | --- | --- |
@@ -36,6 +36,7 @@ The first time, the window takes you through a first hunt: five cards on the cha
 | `--theme night` | `day`, `night` or `high_contrast` |
 | `--compact` | only the chart and the flight recorder; opening a tab brings the rest |
 | `--text-size large` | `normal`, `large` or `largest`; also in Setup |
+| `--unit km` | distances in `m`, `km`, `ft` or `NM`; also in Setup |
 | `--fullscreen` | fills the screen |
 
 The window draws as many frames a second as your screen shows, or 120 if it cannot tell; Setup offers 30, 60 and 120. It remembers its size, your settings and every mission you finish. All of it is in `~/.drone_jammer`; set `DRONE_JAMMER_HOME` to use another folder.
@@ -82,7 +83,7 @@ Setup can hide two or three jammers, to be reported one after the other, and set
 
 **The first hunt** takes a new user through these steps on one friendly map, a card at a time: mission 8437 with the easy settings, whatever your own are. `F1` flies it again, and so does a button in the Legend tab. It is practice: it is not kept in the Record tab and sets no best, and your settings are back when it is over. A start that asks for something else (a flight file, `--mission`, `--daily`, `--compare` or `--hunt`) leaves it for the next time, and so does the compact window.
 
-The map was found by measuring. Of the first 28,000 missions, 23 have the jammer 350 to 500 m from the start and in clear view, the limit line between the two, a lobe of 12° or less, and free ground with GPS to both sides. Each was flown by script the way the cards ask, 16 times; the best five through the lesson itself, 66 times; and the best two 198 times, with different timings. This one gives a careful beginner the most: 48 of 100 in the middle, half of the tries between 32 and 67, with the mark 77 m off; the runner-up gives 36. From that far the lobe is good to about 9°, so two lines cannot do much better.
+The map was found by measuring. Of the first 28,000 missions, 23 have the jammer 350 to 500 m from the start and in clear view, the limit line between the two, a lobe of 12° or less, and free ground with GPS to both sides. Each was flown by script the way the cards ask, 16 times; the best five through the first hunt itself, 66 times; and the best two 198 times, with different timings. This one gives a careful beginner the most: 48 of 100 in the middle, half of the tries between 32 and 67, with the mark 77 m off; the runner-up gives 36. From that far the lobe is good to about 9°, so two lines cannot do much better.
 
 **Today's hunt** (in Setup, or `--daily`) is one map a day with the standard settings, so everyone hunts the same jammer; only your first try counts. `Ctrl+C` copies the result of a flight as one line to pass on.
 
@@ -121,7 +122,7 @@ What the check is worth, measured with the window's time steps on missions 0 to 
 | Furthest off during a two-minute hunt | 199 m for half of them, 251 m at most | 109 m for half of them, 300 m at most |
 | Off at the end of the two minutes, for half of them | 109 m or more | 57 m or more |
 
-On 120 flights without a spoofer, half of them in storms among moving obstacles, the check raised no alarm. It does not give GPS back: a spoofer that has been found out is as good as a jammer. The drone then flies on dead reckoning, and in wind and fog that drifts as far as the fake would have led. The autopilot finds a spoofer either way, because it flies up the bearing and never asks where it is.
+On 240 flights without a spoofer, half of them in storms among moving obstacles, the check raised no alarm. It does not give GPS back: a spoofer that has been found out is as good as a jammer. The drone then flies on dead reckoning, and in wind and fog that drifts as far as the fake would have led. The autopilot finds a spoofer either way, because it flies up the bearing and never asks where it is.
 
 ## Replay, compare, share
 
@@ -198,7 +199,7 @@ python -m drone_jammer --mission 1259 --compare examples/agent-1259.flight
 
 **Reward**: 0.1 per metre closer, −0.05 per step, −1 per collision, −50 for an empty battery or the mission clock running out, and 100 plus up to 20 for the battery left on reaching the jammer. Progress cancels out over any detour, so circling earns nothing.
 
-**`info`**: `drone_pos`, `jammer_pos`, `distance`, `cn0`, `jam_to_signal`, `snr` (telemetry), `gps`, `spoofed`, `fix_error`, `bit_errors`, `energy`, `time`, `event`, `intrinsic_reward` (a novelty bonus) and, on the last step, `mission`. `jam_to_signal` is in dB over the GPS signal; the zero of the chart is about 34 on that scale (35 for noise, 32 for a tone, 0 for a spoofer). `spoofed` is the truth, whether the receiver follows a fake; `gps` says `"spoofed"` only once the drone has noticed.
+**`info`**: `drone_pos`, `jammer_pos`, `distance`, `cn0`, `jam_to_signal`, `snr` (telemetry), `gps`, `spoofed`, `fix_error`, `bit_errors`, `energy`, `time`, `jammers_left`, `event`, `intrinsic_reward` (a novelty bonus) and, on the last step, `mission`. `jam_to_signal` is in dB over the GPS signal; the zero of the chart is about 34 on that scale (35 for noise, 32 for a tone, 0 for a spoofer). `spoofed` is the truth, whether the receiver follows a fake; `gps` says `"spoofed"` only once the drone has noticed.
 
 `render_mode="human"` opens the same window on the agent's flight; `"rgb_array"` returns the picture.
 

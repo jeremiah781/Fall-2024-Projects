@@ -911,8 +911,10 @@ class Chart:
         elif reading.wing is not None and np.linalg.norm(point - reading.wing.position) < grab:
             off = float(np.linalg.norm(reading.wing.position - reading.wing.estimate))
             which = "the" if len(reading.jammers) == 1 else "a"      # of several, not always the one the lead hears
-            lines += ["Wingman", f"Hears {which} jammer on bearing {symbols.compass(reading.wing.bearing):03d}°",
+            lines += ["Wingman", f"Hears {which} {self.words.thing} on bearing {symbols.compass(reading.wing.bearing):03d}°",
                       f"Off its own estimate by {say_distance(off, self.unit)}"]
+        elif any(where is not None and np.linalg.norm(point - where) < grab for where in self.fixes):
+            lines += ["Where the two drones' lines cross"]
         elif near := [k for k in self.visible_jammers(reading) if np.linalg.norm(point - reading.jammers[k]) < grab]:
             radio = sim.config.radio
             lines += [self.words.thing.capitalize(), f"{transmitted_dbm(radio):.0f} dBm, {wording.signal(radio.jammer_kind)}"

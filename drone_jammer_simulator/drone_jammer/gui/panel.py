@@ -158,7 +158,7 @@ class Panel:
             self.app.receiver.draw(target, body, frame, reading, self.app.cursor)
         elif tab == "Weather":
             self.app.ui.locked = (self.app.external or self.app.watching or self.app.recorder.cursor is not None
-                                  or self.app.lesson.running)
+                                  or self.app.lesson.running or self.app.is_daily)
             self._draw_weather(target, body, reading)
             self.app.ui.locked = False
         elif tab == "Setup":
@@ -339,6 +339,8 @@ class Panel:
             note = "Set by the environment."
         elif app.lesson.running:
             note = "The first hunt has a calm, clear sky."
+        elif app.is_daily:
+            note = "Today's hunt has the same weather for everyone."
         y = row.bottom + pen.px(8)
         pen.text(target, pen.fit(note, "note", rect.width), (rect.x, y), "note", theme.quiet)
         y += pen.px(28)
@@ -540,8 +542,9 @@ class Panel:
     # -- legend -------------------------------------------------------------------------
     def _draw_legend(self, target, rect) -> None:
         pen, ui, say = self.app.pen, self.app.ui, self.app.chart.words
+        pair = (("Wingman, second drone", self._show_wingman), ("Where both lines cross", self._show_ring))
         entries = (
-            ("Drone", self._show_drone), ("Wingman, second drone", self._show_wingman),
+            ("Drone", self._show_drone), *(pair if self.app.sim.wing is not None else ()),     # only when there are two
             ("Where it thinks it is", self._show_belief),
             ("Path flown and believed", self._show_paths), ("Compass, 3 means 030°", self._show_compass),
             (say.legend, self._show_jammer), ("Direction of the signal", self._show_bearing),
@@ -549,7 +552,7 @@ class Panel:
             ("Obstacle, blocks radio", self._show_obstacle), ("Moving obstacle", self._show_moving),
             ("Rain and wind", self._show_weather), ("Wind, 8 m/s to 090°", self._show_barb),
             ("Route", self._show_route), ("Your mark in a hunt", self._show_mark),
-            ("Bearing line you drew", self._show_line), ("Flight you compare with", self._show_rival))
+            ("Bearing line", self._show_line), ("Flight you compare with", self._show_rival))
         keys = VIEW_KEYS if self.app.external else MISSION_KEYS + VIEW_KEYS
         if self.app.external:
             entries = entries[:-4]
@@ -624,6 +627,13 @@ class Panel:
 
     def _show_drone(self, target, x, y) -> None:
         symbols.drone(self.app.pen, target, (x, y), math.pi / 2, self.app.theme.nav, self.app.theme.paper)
+
+    def _show_ring(self, target, x, y) -> None:
+        pen, theme = self.app.pen, self.app.theme
+        for rise in (pen.px(8), -pen.px(8)):
+            ends = [(x - pen.px(24), y + rise), (x + pen.px(24), y - rise)]
+            dashes(target, theme.jam, ends, 9 * pen.scale, 5 * pen.scale, 1.5 * pen.scale)
+        symbols.fix(pen, target, (x, y), theme.nav, theme.paper)
 
     def _show_wingman(self, target, x, y) -> None:
         pen, theme = self.app.pen, self.app.theme

@@ -201,6 +201,8 @@ class App:
         self.deadline = None        # s of mission time at which an environment stops
         self.previous_best = None   # in the record, before the mission that just ended
         self._own_settings = None   # the user's, while today's hunt flies with the standard ones
+        self._daily = self._practice = False        # today's hunt is on, and it is not the first try at it
+        self._notes = {}            # notices as the rows they are drawn in
         self._dt = TICK
         self.now = 0.0              # s of real time shown, drives the weather marks
         if not external:
@@ -304,29 +306,38 @@ class App:
             return self.session.flight.pilot
         return "Autopilot" if self.session.by_autopilot > self.session.by_hand else "You"
 
-    def new_mission(self, number: int | None = None) -> None:
-        """Fly mission ``number``, or the one after this."""
+    def new_mission(self, number: int | None = None, daily: bool | None = None) -> None:
+        """Fly mission ``number``, or the one after this.
+
+        ``daily`` says whether it is today's hunt, which only ``fly_daily`` starts; left
+        out, today's hunt stays what it is when the same mission begins again.
+        """
         self.close_flight()
         self._finish_mission()
         self._drop_autosave()
         if self.lesson.running:         # its own mission again is the first hunt again; any other ends it
             number = self.lesson.before_mission(self, number)
         number = self.sim.next_number() if number is None else number
-        if self._own_settings is not None and number != daily_number() and not self.lesson.running:
+        if daily is None:
+            daily = self.is_daily and number == self.sim.number
+        if self._own_settings is not None and not daily and not self.lesson.running:
             # Today's hunt and the first hunt had settings of their own; now the user's are back.
             preferences.restore_mission(self.sim, self._own_settings)
             self._own_settings = None
+        # A try after the first is practice, and the line that is passed on says so.
+        self._practice = daily and self.record is not None and self.record.flown(number)
+        self._daily = daily
         self.sim.start(number)
         self._begin_mission()
 
-    def fly_mission(self, number: int, hunt: bool | None = None) -> None:
+    def fly_mission(self, number: int, hunt: bool | None = None, daily: bool | None = None) -> None:
         """Start mission ``number`` as the hunt or the free flight it was, if that is known."""
         self.close_flight()
         if hunt is not None:
             self.lesson.game = hunt         # also after the first hunt, if this ends it
             if hunt != self.session.hunt:
                 self.session.hunt, self.autopilot = hunt, not hunt
-        self.new_mission(number)
+        self.new_mission(number, daily)
 
     def fly_again(self) -> None:
         """The same mission from the start; a saved flight being watched stays beside it."""
@@ -349,7 +360,7 @@ class App:
         self.sim.config.radio.jammer_kind, self.sim.config.radio.spoof_check = "sweep", True
         self.sim.apply_preset("Custom")
         self.retune()
-        self.fly_mission(daily_number(), hunt=True)
+        self.fly_mission(daily_number(), hunt=True, daily=True)
         again = self.record is not None and self.record.flown(self.sim.number)
         self.say("Today's hunt again, for practice: the first try is the one that counts." if again else
                  "Today's hunt: the same jammer for everyone, with the standard settings.", 7)
@@ -376,15 +387,19 @@ class App:
         sim, unit = self.sim, self.chart.unit
         day = time.strftime("%d %b %Y", time.strptime(str(sim.number), "%Y%m%d")).lstrip("0") if self.is_daily else ""
         pair = " with two drones" if sim.wing is not None else ""       # which is easier, so it is said
-        what = f"hunt of {day}" if day else f"mission {sim.number}{', a hunt' if self.session.hunt else ''}{pair}"
+        what = (f"hunt of {day}{', a practice try' if self._practice else ''}" if day else
+                f"mission {sim.number}{', a hunt' if self.session.hunt else ''}{pair}")
         clock = f"{int(sim.time) // 60}:{int(sim.time) % 60:02d}"
         if not self.over:
             how = f"in the air for {clock}"
         elif sim.status == CAPTURED:
             thing = self.chart.words.thing
             how = f"flew onto the {thing} in {clock}" if len(sim.jammers) == 1 else f"flew onto all {len(sim.jammers)} {thing}s in {clock}"
-        elif sim.status == REPORTED:
+        elif sim.status == REPORTED and len(sim.jammers) == 1:
             how = f"reported it {say_distance(sim.guess_error, unit)} off in {clock}"
+        elif sim.status == REPORTED:        # each one as it was dealt with: flown onto, or reported so far off
+            off = [say_distance(find.error, unit) if find.point is not None else "flown onto" for find in sim.finds]
+            how = f"dealt with {len(off)} {self.chart.words.thing}s ({', '.join(off)}) in {clock}"
         else:
             how = f"{sim.status} after {clock}, {say_distance(sim.distance, unit)} short"
         score = f"{whole(sim.hunt_score())} of 100" if self.session.hunt else f"score {whole(sim.score())}"
@@ -405,9 +420,13 @@ class App:
 
     @property
     def is_daily(self) -> bool:
-        """Today's hunt is being flown.  With a wingman the same map is easier, so it is a mission like any other."""
+        """Today's hunt is being flown: today's map, as a hunt, started with the standard settings.
+
+        The same map with the user's own settings, reached by typing its number or from
+        the record, is a mission like any other.
+        """
         home = self._home
-        return home.hunt and home.sim.number == daily_number() and home.sim.wing is None and not self.watching
+        return self._daily and home.hunt and home.sim.number == daily_number() and home.sim.wing is None and not self.watching
 
     def _debrief(self) -> list[str]:
         """What a finished hunt can teach: where the points went, and how good the bearing lines were."""
@@ -1311,25 +1330,40 @@ class App:
         if self.timing:
             busy = 1e3 * float(np.median(self._times)) if self._times else 0.0
             lines.append(f"{self.pacer.rate:.0f} of {self.frame_rate} frames a second, {busy:.1f} ms to draw each")
-        lines = [pen.fit(line, "body", rect.width - pen.px(48)) for line in lines]
         if not lines:
             return None
+        notes = [self._wrapped(line, rect.width - pen.px(48)) for line in lines]
         # In the first corner where nothing important is.
-        block = pygame.Rect(0, 0, max(pen.width(line, "body") for line in lines) + pen.px(24), pen.px(38) * len(lines))
+        block = pygame.Rect(0, 0, max(wide for wide, _ in notes) + pen.px(24),
+                            sum(pen.px(38) + (len(rows) - 1) * pen.height("body") for _, rows in notes))
         inner, symbols = rect.inflate(-pen.px(24), -pen.px(24)), self.chart.symbol_places(moment)
         for corner in ("topleft", "topright", "bottomleft"):
             setattr(block, corner, getattr(inner, corner))
             if not any(block.inflate(pen.px(50), pen.px(50)).collidepoint(at) for at in symbols):
                 break
         y = block.y
-        for line in lines:
-            tab = pygame.Rect(0, y, pen.width(line, "body") + pen.px(24), pen.px(32))
+        for wide, rows in notes:
+            tab = pygame.Rect(0, y, wide + pen.px(24), pen.px(32) + (len(rows) - 1) * pen.height("body"))
             tab.x = block.x if corner.endswith("left") else block.right - tab.width
             pygame.draw.rect(target, theme.paper, tab)
             pygame.draw.rect(target, theme.ink, tab, 1)
-            pen.text(target, line, tab.center, "body", theme.ink, "center")
+            for k, row in enumerate(rows):
+                pen.text(target, row, (tab.x + pen.px(12), tab.y + pen.px(16) + k * pen.height("body")), "body", theme.ink,
+                         "midleft")
             y = tab.bottom + pen.px(6)
         return block
+
+    def _wrapped(self, line: str, room: int) -> tuple[int, list[str]]:
+        """A notice as the rows it takes in ``room``, three at most, and the width of the widest.  Kept: it is asked every frame."""
+        key = (line, room, self.pen.scale)
+        if key not in self._notes:
+            if len(self._notes) > 60:
+                self._notes.clear()
+            rows = self.pen.wrap(line, "body", room)
+            if len(rows) > 3:
+                rows = [*rows[:2], self.pen.fit(" ".join(rows[2:]), "body", room)]
+            self._notes[key] = max(self.pen.width(row, "body") for row in rows), rows
+        return self._notes[key]
 
     # -- running -----------------------------------------------------------------------------
     def run(self) -> None:

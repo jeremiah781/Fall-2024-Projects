@@ -169,7 +169,8 @@ class Flight:
         shapes.update(jammers=(count, *jammers, 2), active=(count, *jammers))
         if not count or jammers[0] < 1 or any(data[name].shape != shape for name, shape in shapes.items()):
             raise FlightError("The flight is damaged: its parts do not fit together.")
-        if not all(np.isfinite(data[name]).all() for name in shapes):
+        numbers = [*shapes, *(name for name in data if name.startswith("wing_"))]
+        if not all(data[name].dtype.kind in "fiub" and np.isfinite(data[name]).all() for name in numbers):
             raise FlightError("The flight is damaged: it contains impossible numbers.")
         if about["status"] not in ENDINGS or about["pilot"] not in ("You", "Autopilot", "Agent"):
             raise FlightError("The flight is damaged: it does not say how it ended.")
@@ -181,6 +182,7 @@ class Flight:
             raise FlightError("The flight is damaged: there is too much in it.")
         config = Config(*(_section(kind, about["config"][name])
                           for name, kind in (("world", WorldConfig), ("radio", RadioConfig), ("rewards", Rewards))))
+        _near_the_field(config.world.size, "its drone", data["position"], data["estimate"])
         wings = _wing_readings(data, count, config.world.size) if config.world.drones > 1 else [None] * count
         readings = [Reading(
             wing=wings[i],
@@ -245,16 +247,22 @@ def _bring_up_to_date(data: dict, about: dict) -> None:
         about["finds"].append([0, float(data["time"][-1]), error, guess, float(data["distance"].min())])
 
 
+def _near_the_field(size: float, whose: str, *places) -> None:
+    """Dead reckoning strays off the field, on a small one by several times its size, but not by a hundred.
+
+    The chart has to draw these places, and a line to a place a million metres off never ends.
+    """
+    if any(np.abs(place - size / 2).max() > 100 * size for place in places):
+        raise FlightError(f"The flight is damaged: {whose} is nowhere near the field.")
+
+
 def _wing_readings(data: dict, count: int, size: float) -> list:
     """The second drone at every reading.  A flight with two drones has to say where the second one was."""
     shapes = {name: (count, 2) if name in PAIRS else (count,) for name in WING}
     parts = {name: data.get(f"wing_{name}") for name in WING}
     if any(part is None or part.shape != shapes[name] or not np.isfinite(part).all() for name, part in parts.items()):
         raise FlightError("The flight is damaged: it does not say where its second drone was.")
-    # Dead reckoning strays off the field, on a small one by several times its size, but not by a hundred:
-    # the chart has to draw these places.
-    if any(np.abs(parts[name] - size / 2).max() > 100 * size for name in ("position", "estimate")):
-        raise FlightError("The flight is damaged: its second drone is nowhere near the field.")
+    _near_the_field(size, "its second drone", parts["position"], parts["estimate"])
     return [WingReading(*(parts[name][i] if name in PAIRS else float(parts[name][i]) for name in WING))
             for i in range(count)]
 
