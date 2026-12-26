@@ -1,0 +1,28 @@
+[project]
+name = "drone-jammer"
+version = "1.0.0"
+readme = "README.md"
+description = "Hunt a GPS jammer with a drone: a Gymnasium environment and an interactive chart"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26", "scipy>=1.11", "gymnasium>=1.0", "pygame>=2.5; python_version<'3.14'", "pygame-ce>=2.5; python_version>='3.14'", "contourpy>=1.2", "pillow>=10"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["drone_jammer*"]
+
+[tool.setuptools.package-data]
+drone_jammer = ["fonts/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-p no:cacheprovider"
+
+[tool.ruff]
+line-length = 125
