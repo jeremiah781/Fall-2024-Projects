@@ -193,6 +193,13 @@ def test_missions_are_remembered_between_sessions(app, home):
     assert record.best("Autopilot") == entry.score and record.best("Hunts") is None
 
 
+def test_the_same_mission_ended_twice_in_a_second_keeps_both_recordings(home):
+    record = Record(home)
+    first, second = record.add(flown(7, 0.5), "Custom"), record.add(flown(7, 2.0), "Custom")
+    assert first.file != second.file
+    assert [Flight.load(record.path(entry)).sim.time for entry in (first, second)] == pytest.approx([0.5, 2.0])
+
+
 def test_the_record_survives_a_bad_line_and_clears_old_recordings(home, monkeypatch):
     monkeypatch.setattr("drone_jammer.gui.record.KEEP", 2)
     record = Record(home)

@@ -266,11 +266,13 @@ class Autopilot:
 
     headings = np.linspace(0, 2 * math.pi, 48, endpoint=False)
 
-    def __init__(self):
+    def __init__(self, sent: bool = False):
         self._last = None
         self._trail: deque = deque()    # (time, position) over the last few seconds
         self._bias = 0.0
         self._then = 0.0
+        self._sent = sent               # it is sent to places, and may be sent back the way it came
+        self._aim = None
 
     def heading(self, position, bearing: float, reach: float, rects, clearance: float, size: float,
                 time: float, speed: float):
@@ -283,6 +285,12 @@ class Autopilot:
                             np.where(direction < -1e-9, -position / direction, np.inf))
         free = np.minimum(free, np.maximum(room.min(axis=1), 0.0))
 
+        if self._sent:
+            swing = 0.0 if self._aim is None else abs((bearing - self._aim + math.pi) % (2 * math.pi) - math.pi)
+            if swing > math.pi / 2:     # sent another way: turning round is not being stuck
+                self._trail.clear()
+                self._bias = 0.0
+            self._aim = bearing
         self._watch_progress(position, time, speed)
         off_target = np.abs((self.headings - bearing - self._bias + math.pi) % (2 * math.pi) - math.pi)
         cost = off_target + 4.0 * np.clip(1 - free / reach, 0, 1)

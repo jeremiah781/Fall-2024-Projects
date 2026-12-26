@@ -52,7 +52,11 @@ class Record:
         """Remember a flight.  Raises OSError when it cannot be written."""
         sim = flight.sim
         reported = [find.error for find in sim.finds if find.point is not None]
-        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{sim.number}{SUFFIX}"
+        stem, more = f"{time.strftime('%Y%m%d-%H%M%S')}-{sim.number}", 1
+        name = stem + SUFFIX
+        while (self.folder / name).exists():        # the same mission ended twice within a second
+            more += 1
+            name = f"{stem}-{more}{SUFFIX}"
         entry = Entry(time.strftime("%Y-%m-%d %H:%M"), sim.number or 0, difficulty, "hunt" if flight.hunt else "flight",
                       flight.pilot, flight.outcome, round(sim.time, 1), round(sim.distance_flown, 1),
                       round(flight.score, 1), round(max(reported), 1) if reported and not sim.active.any() else -1.0,

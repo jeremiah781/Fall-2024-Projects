@@ -99,7 +99,7 @@ class Wingman:
         self.position = np.array(position, dtype=float)
         self.velocity, self.command = np.zeros(2), np.zeros(2)
         self.rng = rng
-        self.navigator, self.finder, self.pilot = Navigator(self.position, rng, sensors), DirectionFinder(rng), Autopilot()
+        self.navigator, self.finder, self.pilot = Navigator(self.position, rng, sensors), DirectionFinder(rng), Autopilot(sent=True)
         self.axis = axis                    # rad, the lead's bearing as the formation follows it
         self.side = 1.0                     # 1 flies on the left of that bearing, -1 on the right
         self.steered = 0.0                  # s, when it last chose its course
@@ -152,7 +152,7 @@ class Simulation:
         self._found_on_the_way = 0.0        # m by which the next jammer is further than the one just found
         self.navigator = Navigator(self.position, rng, np.random.default_rng((self.frame_seed, 11)))
         self.finder = DirectionFinder(rng)
-        self.autopilot, self.courier = Autopilot(), Autopilot()     # one hunts, one flies to points
+        self.autopilot, self.courier = Autopilot(), Autopilot(sent=True)   # one hunts, one flies to points
         self.time, self.distance_flown, self.collisions = 0.0, 0.0, 0
         self.start_distance = self._nearest()[1]
         self.energy = 100.0

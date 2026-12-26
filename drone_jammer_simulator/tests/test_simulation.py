@@ -255,6 +255,29 @@ def test_the_autopilot_takes_over_without_a_detour():
         assert sim.distance < gap - 30
 
 
+def test_sent_back_the_way_it_came_the_drone_turns_round_and_comes():
+    """Turning round at speed gets the drone nowhere for a few seconds.  That is not being stuck."""
+    for seed in range(4):
+        sim, k = empty_field(seed, drones=2, response_time=0.3), 0
+        home = sim.navigator.estimate.copy()
+        way = np.array([math.cos(seed), math.sin(seed)])
+        while sim.time < 4.0:                       # out at full speed
+            if k % 6 == 0:
+                course = sim.heading_to(home + 400 * way)
+            sim.advance(1 / 60, course)
+            k += 1
+        turned, beside, span = sim.time, 0.0, 0.0
+        while (course := sim.heading_to(home)) is not None and sim.time < turned + 20:
+            for _ in range(6):
+                sim.advance(1 / 60, course)
+                gap = sim.position - home
+                beside = max(beside, abs(gap[0] * way[1] - gap[1] * way[0]))
+                span = max(span, abs(float(np.linalg.norm(sim.wing.position - sim.position)) - WING_SPAN))
+        assert sim.time - turned < 6, seed          # 4 s out, about as long back
+        assert beside < 15, seed                    # and by the way it went, not round a detour
+        assert span < 20, seed                      # the wingman turns round with it
+
+
 def test_the_difficulty_shown_is_the_one_in_force():
     sim = Simulation(seed=0)
     assert sim.preset == "Custom"
