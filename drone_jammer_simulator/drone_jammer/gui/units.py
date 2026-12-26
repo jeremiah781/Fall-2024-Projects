@@ -30,6 +30,13 @@ def whole(value: float) -> str:
     return str(round(value))
 
 
+def say_roughly(metres: float, unit: str) -> str:
+    """For sentences that give a rough figure: to the nearest ten metres or feet."""
+    if unit in ("m", "ft"):
+        metres = round(metres * UNITS[unit] / 10) * 10 / UNITS[unit]
+    return say_distance(metres, unit)
+
+
 def say_distance(metres: float, unit: str) -> str:
     """For sentences: with its unit, and in metres where kilometres or miles would read 0.00."""
     if unit in ("km", "NM") and metres * UNITS[unit] < 0.1:

@@ -10,6 +10,7 @@ from ..flight import SUFFIX, Flight, replace_file
 from ..simulation import CLOSE_ENOUGH
 
 KEEP = 60           # recorded flights; the table itself is never shortened
+HUNTS = ("Hunts", "Autopilot hunts")        # the groups that are scored as hunts
 
 
 @dataclass
@@ -18,7 +19,7 @@ class Entry:
     mission: int
     difficulty: str
     game: str           # "hunt" or "flight"
-    pilot: str          # "You" or "Autopilot"
+    pilot: str          # "You", or "Autopilot": a hunt in which it made a move is its own
     outcome: str
     seconds: float
     metres: float
@@ -58,8 +59,8 @@ class Record:
             more += 1
             name = f"{stem}-{more}{SUFFIX}"
         entry = Entry(time.strftime("%Y-%m-%d %H:%M"), sim.number or 0, difficulty, "hunt" if flight.hunt else "flight",
-                      flight.pilot, flight.outcome, round(sim.time, 1), round(sim.distance_flown, 1),
-                      round(flight.score, 1), round(max(reported), 1) if reported and not sim.active.any() else -1.0,
+                      flight.pilot, flight.outcome, round(sim.time, 3), round(sim.distance_flown, 3),
+                      round(flight.score, 3), round(max(reported), 3) if reported and not sim.active.any() else -1.0,
                       name, sim.config.world.drones)
         self.entries.append(entry)
         flight.save(self.folder / name)
@@ -87,15 +88,19 @@ class Record:
         replace_file(self.table, lambda file: file.write((heading + ending + rest).encode("utf-8")))
 
     def select(self, group: str) -> list[Entry]:
-        """'Hunts', 'By hand' or 'Autopilot', oldest first."""
-        if group == "Hunts":
-            return [e for e in self.entries if e.game == "hunt"]
-        pilot = "You" if group == "By hand" else "Autopilot"
-        return [e for e in self.entries if e.game == "flight" and e.pilot == pilot]
+        """'Hunts', 'Autopilot hunts', 'By hand' or 'Autopilot', oldest first.
+
+        The hunts of the autopilot are kept apart from the user's own, which they are to be measured against.
+        """
+        game = "hunt" if group in HUNTS else "flight"
+        by_autopilot = group.startswith("Autopilot")
+        return [e for e in self.entries if e.game == game and (e.pilot == "Autopilot") == by_autopilot]
 
     @staticmethod
     def group_of(hunt: bool, pilot: str) -> str:
-        return "Hunts" if hunt else "Autopilot" if pilot == "Autopilot" else "By hand"
+        if hunt:
+            return "Autopilot hunts" if pilot == "Autopilot" else "Hunts"
+        return "Autopilot" if pilot == "Autopilot" else "By hand"
 
     def flown(self, mission: int | None) -> bool:
         """Has this map been on the screen before?"""
@@ -104,7 +109,8 @@ class Record:
     def counted(self, group: str) -> list[Entry]:
         """The entries that count towards a best score.
 
-        A hunt on a map that was flown before is practice: its answer had been shown.
+        A hunt on a map that was flown before is practice: its answer had been shown, by
+        the user's own flight or by the autopilot's.  The autopilot remembers no map.
         """
         if group != "Hunts":
             return self.select(group)

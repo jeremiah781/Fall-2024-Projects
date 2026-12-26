@@ -19,7 +19,7 @@ pip install -e .
 python -m drone_jammer
 ```
 
-The first time, the window takes you through a first hunt: five cards on the chart, and each waits until you have done what it says. *Skip the first hunt* is on every card. In a free flight the autopilot flies until you click the map or touch an arrow key; `P` hands it back. `N` starts another mission.
+The first time, the window takes you through a first hunt: five cards on the chart, and each waits until you have done what it says. *Skip the first hunt* is on every card. In a free flight the autopilot flies until you click the map or touch an arrow key; `P` hands it back. In a hunt, `P` lets it [show how a hunt is done](#hunt). `N` starts another mission.
 
 | Option | What it does |
 | --- | --- |
@@ -81,11 +81,29 @@ Setup can hide two or three jammers, to be reported one after the other, and set
 
 **A wingman.** One bearing line says which way the jammer lies, not how far. Setup can add a second drone, the wingman (`--drones 2`). It flies itself, 150 m to one side of yours and across the direction of the jammer, and it has a direction finder of its own; the chart fills in around it too. `O` then rules a line from each drone at the same moment, and a blue ring marks where the two cross. That ring is a first idea, not an answer. From 400 m two presses in three give one, and half of those rings lie within about 105 m of the jammer, which is about what two lines ruled 150 m apart by one drone give, without the flying in between. From 250 m half lie within 60 m, and the middle of the rings of five presses within 40 m. The wingman finds nothing by itself and uses no battery. Today's hunt is always flown alone, and the Record tab marks the missions that had a wingman.
 
+**The autopilot hunts too.** In a hunt, `P` or the tick box *Autopilot* under the two buttons hands it the controls, so that you can watch how it is done and then try to beat it. It goes by what you have in front of you and nothing else: where the drone thinks it is, the lobe and how fat it is, the *Jamming* gauge, what GPS says of itself, the obstacles and the edge of the field, the clock and the battery. It watches the lobe swing and rules a line down its middle, flies a leg to one side along the edge of where GPS still works, rules more lines on the way, moves the mark to where the lines meet, and reports when another leg would cost more than it brings, or when the battery is nearly empty, which is how about a quarter of its hunts end. Where GPS gives out it backs out the way it came and rules nothing until GPS is back. A wingman's line counts for it only while the wingman had GPS in the last eight seconds. The line under the title says what it is doing and why. A click on the map, an arrow key or the stick takes the controls back in mid-hunt, and so does a line, a mark or a report of your own; the lines and the mark stay as they are.
+
+![The autopilot in mid-hunt: ten lines ruled from a leg along the edge of GPS meet at its mark, and the line under the title says what it does next](docs/autopilot-hunt.png)
+
+What it is worth, measured with the window's time steps on missions 1,000 to 1,199, which it was not tuned on. Each figure is the middle hunt of the 200, with the quarter marks in brackets:
+
+| Hunt | Score | Report off by | Time | Reported within 40 m | Came closer than 200 m | Flying onto it scores |
+| --- | --- | --- | --- | --- | --- | --- |
+| One jammer, Custom | 68 (52 to 77) | 31 m (19 to 64) | 60 s (54 to 68) | 59 of 100 | 7 of 100 | 50 |
+| One jammer, Challenging | 64 (47 to 74) | 41 m (24 to 76) | 57 s (52 to 60) | 50 of 100 | 0 of 100 | 50 |
+| Two jammers | 50 (40 to 62) | 90 m (47 to 152), the worse of the two | 140 s (125 to 156) | 20 of 100 | 24 of 100 | 49 |
+| A jammer on the move | 45 (29 to 65) | 87 m (46 to 138) | 22 s (19 to 33) | 20 of 100 | 1 of 100 | 50 |
+| One jammer, with a wingman | 66 (54 to 76) | 36 m (19 to 59) | 62 s (57 to 71) | 56 of 100 | 4 of 100 | 50 |
+| A spoofer, and the drone checks its GPS | 63 (51 to 73) | 40 m (23 to 68) | 64 s (53 to 73) | 50 of 100 | 1 of 100 | 50 |
+| A spoofer, and the drone believes its GPS | 66 (51 to 75) | 35 m (21 to 67) | 61 s (54 to 70) | 55 of 100 | 1 of 100 | 50 |
+
+All 1,400 hunts ended with a report. With one jammer the autopilot is worth 18 points more than flying onto it. With two jammers it is worth hardly more, and a jammer that moves at 3 m a second is better flown onto. A wingman makes no difference to it. Buildings give it the most trouble: in the 36 hunts of the first row in which the lobe was fat for more than a third of the time, the middle score was 53, and in the other 164 it was 70. So it can be beaten, and the Record tab says whether you did: its hunts are listed apart, as *Autopilot hunts*, and never count as yours. A hunt in which it made one move is its own, whoever finished it. Choose one of its hunts there and *Compare* flies the same map against it; a map that it has hunted, to the end or not, is practice for you afterwards, like any map you have seen.
+
 **The first hunt** takes a new user through these steps on one friendly map, a card at a time: mission 8437 with the easy settings, whatever your own are. `F1` flies it again, and so does a button in the Legend tab. It is practice: it is not kept in the Record tab and sets no best, and your settings are back when it is over. A start that asks for something else (a flight file, `--mission`, `--daily`, `--compare` or `--hunt`) leaves it for the next time, and so does the compact window.
 
 The map was found by measuring. Of the first 28,000 missions, 23 have the jammer 350 to 500 m from the start and in clear view, the limit line between the two, a lobe of 12° or less, and free ground with GPS to both sides. Each was flown by script the way the cards ask, 16 times; the best five through the first hunt itself, 66 times; and the best two 198 times, with different timings. This one gives a careful beginner the most: 48 of 100 in the middle, half of the tries between 32 and 67, with the mark 77 m off; the runner-up gives 36. From that far the lobe is good to about 9°, so two lines cannot do much better.
 
-**Today's hunt** (in Setup, or `--daily`) is one map a day with the standard settings, so everyone hunts the same jammer; only your first try counts. `Ctrl+C` copies the result of a flight as one line to pass on.
+**Today's hunt** (in Setup, or `--daily`) is one map a day with the standard settings, so everyone hunts the same jammer; only your first try counts. `Ctrl+C` copies the result of a flight as one line to pass on. In today's hunt the autopilot gets the controls only after your try, and a hunt of its own is never the line that is copied.
 
 Every mission has a number, at the bottom right. Type a friend's number there and you both hunt the same jammer.
 
@@ -101,7 +119,7 @@ Fly the same hunt twice. First with a drone that believes its GPS:
 python -m drone_jammer --jammer spoof --no-spoof-check --hunt --mission 5
 ```
 
-![A hunt in which the drone believes fake GPS: it thinks it is 118 m from where it is, and its bearing lines start from the wrong places](docs/fake-gps.png)
+![A hunt in which the drone believes fake GPS: it thinks it is 128 m from where it is, and its bearing lines start from the wrong places](docs/fake-gps.png)
 
 The title says "GPS looks strong", and the Receiver tab stays calm, because fake GPS hides under the noise just as the real signal does. Only the *GPS signal* gauge has a clue: more than the satellites deliver. A thin blue line on the chart shows the lie: it runs from the drone to where the drone thinks it is, with the metres between the two. Click the map and the drone stops beside the point; rule a bearing line and it starts from the wrong place.
 
@@ -122,7 +140,7 @@ What the check is worth, measured with the window's time steps on missions 0 to 
 | Furthest off during a two-minute hunt | 199 m for half of them, 251 m at most | 109 m for half of them, 300 m at most |
 | Off at the end of the two minutes, for half of them | 109 m or more | 57 m or more |
 
-On 240 flights without a spoofer, half of them in storms among moving obstacles, the check raised no alarm. It does not give GPS back: a spoofer that has been found out is as good as a jammer. The drone then flies on dead reckoning, and in wind and fog that drifts as far as the fake would have led. The autopilot finds a spoofer either way, because it flies up the bearing and never asks where it is.
+On 240 flights without a spoofer, half of them in storms among moving obstacles, the check raised no alarm. It does not give GPS back: a spoofer that has been found out is as good as a jammer. The drone then flies on dead reckoning, and in wind and fog that drifts as far as the fake would have led. The autopilot finds a spoofer either way, because it flies up the bearing and never asks where it is. The autopilot of a [hunt](#hunt) does ask, since its lines start from where the drone thinks it is, and it cannot know more than the drone does. It keeps to where the gauge says that the real signal is the stronger one, and on missions 1,000 to 1,199 that was enough for a score of 63 with the check and 66 without. At its worst moment of a hunt the drone was 12 m from where it thought it was without the check and 6 m with it, for half of the hunts; in one hunt of ten it was 32 m off or more without the check and 26 m with it, and in the worst hunt 84 m and 144 m.
 
 ## Replay, compare, share
 

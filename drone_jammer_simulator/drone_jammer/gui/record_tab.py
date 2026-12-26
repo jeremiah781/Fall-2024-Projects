@@ -7,12 +7,12 @@ import pygame
 
 from ..flight import Flight, FlightError
 from . import symbols
-from .record import Record
+from .record import HUNTS, Record
 from .recorder import clock_text
 from .theme import mix
 from .units import say_distance, whole
 
-GROUPS = ("Hunts", "By hand", "Autopilot")
+GROUPS = ("Hunts", "Autopilot hunts", "By hand", "Autopilot")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 OUTCOMES = {"captured": "Found", "battery empty": "Battery empty", "out of time": "Out of time", "cut short": "Cut short"}
 
@@ -68,12 +68,13 @@ class RecordTab:
     def _summary(entries, counted, group) -> str:
         if not entries:
             return {"Hunts": "No hunts yet. Press B to start one.",
+                    "Autopilot hunts": "The autopilot has not hunted yet. In a hunt, P hands it the controls.",
                     "By hand": "Nothing flown by hand yet. Click the map to fly there.",
                     "Autopilot": "The autopilot has not finished a mission yet."}[group]
         if not counted:
             return "Only repeats so far. A hunt counts the first time its map is flown."
         found, best = sum(e.found for e in counted), max(counted, key=lambda e: e.score)
-        flown = f"{len(counted)} {'hunt' if group == 'Hunts' else 'mission'}{'s' if len(counted) > 1 else ''}"
+        flown = f"{len(counted)} {'hunt' if group in HUNTS else 'mission'}{'s' if len(counted) > 1 else ''}"
         words = f"{flown}, {found} found. Best score {whole(best.score)}, on mission {best.mission}."
         return words + (" Repeats, in brackets, do not count." if len(counted) < len(entries) else "")
 
@@ -83,7 +84,7 @@ class RecordTab:
         Returns what to say about the dot under the pointer, if there is one.
         """
         pen, ui, theme = self.app.pen, self.app.ui, self.app.theme
-        low, high, ticks = (0, 100, (0, 50, 100)) if group == "Hunts" else (-100, 160, (-100, 0, 100))
+        low, high, ticks = (0, 100, (0, 50, 100)) if group in HUNTS else (-100, 160, (-100, 0, 100))
         plot = pygame.Rect(rect.x + pen.px(38), rect.y + pen.px(8), rect.width - pen.px(48), rect.height - pen.px(16))
 
         def to_y(score):
@@ -214,7 +215,8 @@ class RecordTab:
             flight = self._load(path) if entry else app.this_flight()
             if flight:
                 app.save_flight(flight)
-        if button("copy", rect.x + 2 * (third + gap), y, third, "Copy the result", entry is None):
+        own = not (app.session.hunt and app.pilot == "Autopilot")       # the autopilot's hunt is no result of the user's
+        if button("copy", rect.x + 2 * (third + gap), y, third, "Copy the result", entry is None and own):
             app.copy_result()
         making = app._movie is not None
         if button("gif", rect.x + third + gap, y, third, "Making the GIF" if making else "Make a GIF", usable and not making):

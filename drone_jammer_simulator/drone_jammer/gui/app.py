@@ -19,7 +19,8 @@ import pygame
 from ..config import JAMMER_KINDS
 from ..flight import SUFFIX, Flight, FlightError
 from ..geometry import distance_to_rects
-from ..navigation import SPOOFED, fix
+from ..navigation import FLY, LINE, MARK, REPORT, ROOM_HEADINGS, ROOM_REACH, SPOOFED, STOP, Hunter, Seen, fix
+from ..radio import jam_to_signal_limit
 from ..simulation import CAPTURED, CLOSE_ENOUGH, FLYING, HALVING, REPORTED, STAND_OFF, Simulation
 from . import crash, preferences, wording
 from .chart import Chart
@@ -35,7 +36,7 @@ from .sound import Sounds
 from .theme import THEMES, get_theme
 from .tips import Kept
 from .ui import Ui
-from .units import say_distance, whole
+from .units import say_distance, say_roughly, whole
 
 FULL_SIZE, COMPACT_SIZE = (1600, 1000), (900, 1060)
 STACKED_SIZE = (960, 1720)  # for windows taller than wide
@@ -115,6 +116,8 @@ class Session:
     bearing_log: list = field(default_factory=list)     # every line of the hunt, and last where the jammer was
     debrief: list = field(default_factory=list)     # what a finished hunt has to teach, in sentences
     surveyed: np.ndarray | None = None              # of the chart, while another session is shown
+    hunter: Hunter | None = None                    # the autopilot of a hunt, once it has been handed the controls
+    hunted: bool = False                            # it made a move in this hunt, which is then its own and not the user's
     flight: Flight | None = None                    # the saved flight, if it is one
 
 
@@ -302,9 +305,14 @@ class App:
 
     @property
     def pilot(self) -> str:
-        if self.watching:
-            return self.session.flight.pilot
-        return "Autopilot" if self.session.by_autopilot > self.session.by_hand else "You"
+        return self.session.flight.pilot if self.watching else self._flown_by(self.session)
+
+    @staticmethod
+    def _flown_by(session: Session) -> str:
+        """Who flew a flight of the user's own.  A hunt is the autopilot's as soon as it made one move of it."""
+        if session.hunt:
+            return "Autopilot" if session.hunted else "You"
+        return "Autopilot" if session.by_autopilot > session.by_hand else "You"
 
     def new_mission(self, number: int | None = None, daily: bool | None = None) -> None:
         """Fly mission ``number``, or the one after this.
@@ -320,6 +328,10 @@ class App:
         number = self.sim.next_number() if number is None else number
         if daily is None:
             daily = self.is_daily and number == self.sim.number
+        if self.session.hunt:           # every hunt begins in the user's hands; P brings the autopilot
+            if self.hunting:
+                self._notice_until = 0.0        # what was said of its hunt is over with it
+            self.autopilot = False
         if self._own_settings is not None and not daily and not self.lesson.running:
             # Today's hunt and the first hunt had settings of their own; now the user's are back.
             preferences.restore_mission(self.sim, self._own_settings)
@@ -406,6 +418,9 @@ class App:
         return f"Drone and jammer, {what}: {how}, {score}."
 
     def copy_result(self) -> None:
+        if self.session.hunt and self.pilot == "Autopilot":
+            self.say("The autopilot flew this hunt, so there is no result of yours to pass on.", 6)
+            return
         text = self.result_text()
         try:
             if hasattr(pygame.scrap, "put_text"):       # pygame-ce; the calls below are on their way out there
@@ -501,6 +516,7 @@ class App:
         session.kept, session.mark, session.route, session.bearings = False, None, [], []
         session.fixes, session.bearing_log, session.debrief = [], [], []
         session.by_hand = session.by_autopilot = 0.0
+        session.hunter, session.hunted = None, False
         session.preset = self.sim.preset
         self._owed, self._step, self._course, self._before = 0.0, 0, None, None
         self.recorder.clear()
@@ -538,20 +554,20 @@ class App:
         thing = self.chart.words.thing
         self.say(f"Find the {thing}. The magenta lobe points at it." if on else f"The {thing} is on the chart again.", 6)
 
-    def fly_to(self, point, then: bool = False) -> None:
-        """Send the drone to a point; ``then`` adds it to the end of the route instead."""
+    def fly_to(self, point, then: bool = False) -> bool:
+        """Send the drone to a point; ``then`` adds it to the end of the route instead.  False if an obstacle stands there."""
         size, obstacles = self.sim.config.world.size, self.sim.obstacles
         point = np.clip(np.asarray(point, dtype=float), self.sim.config.world.drone_radius + 3,
                         size - self.sim.config.world.drone_radius - 3)
         if len(obstacles) and distance_to_rects(point, obstacles).min() < self.sim.config.world.drone_radius:
-            self.say("There is an obstacle in that place.")
-            return
+            return False
         first = self.autopilot
         self.autopilot = False
         self.session.route = [*self.session.route, point] if then else [point]
         self._course = self.sim.heading_to(self.session.route[0])
         if first:
             self.say("You are flying. P hands back to the autopilot.")
+        return True
 
     def needs_the_map(self) -> bool:
         """Flying to a point and marking one need the map; say so in the block view."""
@@ -563,6 +579,7 @@ class App:
         if not self.session.hunt:
             self.say("Marks are for hunts. B starts one.")
         elif self.flying:
+            self._hunt_by_hand()
             self.session.mark = np.clip(np.asarray(point, dtype=float), 0, self.sim.config.world.size)
 
     def draw_bearing(self) -> None:
@@ -572,6 +589,7 @@ class App:
         """
         if not self.flying:
             return
+        self._hunt_by_hand()
         sim, session = self.sim, self.session
         drones = [sim] if sim.wing is None else [sim, sim.wing]     # the lead's instruments are the simulation's own
         lines = [(drone.navigator.estimate.copy(), drone.finder.bearing, sim.time) for drone in drones]
@@ -595,6 +613,7 @@ class App:
     def report(self) -> None:
         """End the hunt with the mark as the answer."""
         if self.session.hunt and self.flying:
+            self._hunt_by_hand()
             if self.session.mark is None:
                 self.say(f"Right-click where you think the {self.chart.words.thing} is, then report.")
                 return
@@ -623,8 +642,7 @@ class App:
         if self.lesson.running:     # the first hunt is practice: nothing of it is kept
             return
         self._saved_at = self.now
-        frozen = Flight.of(sim, session.recorder.readings,
-                           "Autopilot" if session.by_autopilot > session.by_hand else "You", session.hunt, True).frozen()
+        frozen = Flight.of(sim, session.recorder.readings, self._flown_by(session), session.hunt, True).frozen()
         self._saving = self._saver.submit(self._write_autosave, frozen)
         if wait:
             self._saving.result()
@@ -650,18 +668,20 @@ class App:
     def _finish_mission(self) -> None:
         """Keep the result of the user's own flight."""
         session, sim = self._home, self._home.sim
-        if self.external or session.kept or sim.status == FLYING:
+        # A hunt that the autopilot had a hand in is kept even if it is left before its end:
+        # its lines and its mark were on the chart, so the map has been seen.
+        left = sim.status == FLYING
+        if self.external or session.kept or (left and not (session.hunt and session.hunted)):
             return
         session.kept = True
         self._drop_autosave()
-        if session.hunt:
+        if session.hunt and not left:
             session.debrief = self._debrief()
-        flight = Flight.of(sim, session.recorder.readings,
-                           "Autopilot" if session.by_autopilot > session.by_hand else "You", session.hunt)
+        flight = Flight.of(sim, session.recorder.readings, self._flown_by(session), session.hunt, cut_short=left)
         if self.record:     # a map flown before is practice, and so is the first hunt: they set no best
             repeat = self.lesson.running or self.record.flown(sim.number)
             self.previous_best = None if repeat else self.record.best(Record.group_of(flight.hunt, flight.pilot))
-        if self.sounds:
+        if self.sounds and not left:
             self.sounds.ended(flight.found)
         if self.offscreen or self.lesson.running:       # nor is the first hunt kept in the record
             return
@@ -880,7 +900,8 @@ class App:
     def _click_chart(self, at) -> None:
         if not self.flying or self.needs_the_map():
             return
-        self.fly_to(self.chart.to_world(at), then=bool(self._modifiers() & pygame.KMOD_SHIFT))
+        if not self.fly_to(self.chart.to_world(at), then=bool(self._modifiers() & pygame.KMOD_SHIFT)):
+            self.say("There is an obstacle in that place.")
 
     def _modifiers(self) -> int:
         return 0 if self.offscreen else pygame.key.get_mods()
@@ -941,12 +962,66 @@ class App:
     def toggle_autopilot(self) -> None:
         if self.watching:
             return                      # a recording flies as it flew
-        if self.session.hunt:
-            self.say("In a hunt you fly. B ends the hunt.")
+        if self.session.hunt and self.lesson.running and not self.autopilot:
+            self.say("The first hunt is yours to fly. In any other, P lets the autopilot hunt.", 6)
             return
+        if self.session.hunt and not self.flying:
+            if self.over:               # nobody has the controls now; nor while the strip shows an earlier moment
+                self.say("This hunt is over. Z flies the map again, and P then lets the autopilot hunt it.", 6)
+            return
+        if self.session.hunt and not self.autopilot and self.is_daily and not self._practice:
+            self.say("Today's hunt is yours first. After your try, Z flies it again and P lets the autopilot hunt it.", 8)
+            return
+        if self.session.hunt and not self.autopilot:
+            self.session.hunter = Hunter(self.sim.config.world.size, lambda metres: say_roughly(metres, self.chart.unit))
         self.autopilot = not self.autopilot
         self.session.route = []
-        self.say("The autopilot is flying." if self.autopilot else "You are flying. Click the map or use the arrow keys.")
+        if self.session.hunt:
+            self.say("The autopilot is hunting. Click the map or use the arrow keys to take over." if self.autopilot else
+                     "You are flying. Click the map or use the arrow keys.", 5)
+        else:
+            self.say("The autopilot is flying." if self.autopilot else "You are flying. Click the map or use the arrow keys.")
+
+    @property
+    def hunting(self) -> bool:
+        """The autopilot has the controls of a hunt."""
+        return self.autopilot and self.session.hunt and self.session.hunter is not None
+
+    def _instruments(self) -> Seen:
+        """What the autopilot of a hunt is shown: what the instruments show a person, and nothing else."""
+        sim, world, radio, wing = self.sim, self.sim.config.world, self.sim.config.radio, self.sim.wing
+        route = self.session.route
+        return Seen(
+            time=sim.time, time_left=world.mission_time_limit - sim.time if world.use_time else math.inf,
+            range_left=sim.energy / world.energy_per_metre * len(sim.active) if world.use_energy else math.inf,
+            estimate=tuple(sim.navigator.estimate.tolist()), gps=sim.navigator.status,
+            jamming=sim.jammer_dbm - radio.gps_rx_dbm - jam_to_signal_limit(radio),
+            bearing=sim.finder.bearing, spread=sim.finder.spread,
+            free=tuple(sim.free_space(ROOM_HEADINGS, ROOM_REACH).tolist()),
+            left=int(sim.active.sum()), going=tuple(route[0].tolist()) if route else None, moving=world.jammer_speed > 0,
+            wing=wing and (tuple(wing.navigator.estimate.tolist()), wing.finder.bearing, wing.finder.spread,
+                           wing.navigator.status))
+
+    def _hunt(self) -> None:
+        """Let the autopilot of a hunt make its next move, by the ways a user's input goes."""
+        session = self.session
+        move = session.hunter.decide(self._instruments(), session.bearings)
+        if move is None:
+            return
+        session.hunted = True
+        self.refresh()
+        self.autopilot = False          # for the moment: its click is one like any other, not the user taking over
+        if move[0] == LINE:
+            self.draw_bearing()
+        elif move[0] == FLY:
+            self.fly_to(move[1])
+        elif move[0] == STOP:
+            session.route = []          # as Esc does
+        elif move[0] == MARK:
+            self.place_mark(move[1])
+        elif move[0] == REPORT:
+            self.report()
+        self.autopilot = True
 
     def _press_key(self, event) -> None:
         key, chart, ui = event.key, self.chart, self.ui
@@ -1096,6 +1171,14 @@ class App:
             self.say("You are flying. P hands back to the autopilot.")
         self.session.route = []
 
+    def _hunt_by_hand(self) -> None:
+        """A line, a mark or a report of the user's own takes the controls of a hunt, as a click on the map does.
+
+        The autopilot's own moves come this way too, with the controls put down for the moment.
+        """
+        if self.hunting:
+            self._take_over()
+
     def steering(self) -> tuple[float, float] | None:
         """``(heading, throttle)`` from the keys held down or the gamepad, None without either."""
         if self.offscreen or self.ui.focus is not None or self.ui.typing is not None:
@@ -1146,6 +1229,10 @@ class App:
         self._owed += min(dt, 0.1) * self.speed
         while self._owed >= TICK and sim.status == FLYING:
             self._owed -= TICK
+            if self.hunting and self._step % RECORD_EVERY == 0:
+                self._hunt()
+                if sim.status != FLYING:
+                    break
             heading, throttle = self._course_now(steer)
             self._before = [state.copy() for state in self._moving()]
             event = sim.advance(TICK, heading, throttle)
@@ -1165,7 +1252,7 @@ class App:
                 why = sim.status.capitalize()       # the battery or the clock
                 sim.report(session.mark, late=True)
                 self._record()
-                self.say(f"{why}, so your mark counts as the report.", 8)
+                self.say(f"{why}, so {'the' if self.hunting else 'your'} mark counts as the report.", 8)
             self._finish_mission()
         elif self.sounds:
             self.sounds.listen(self.now, float(self.recorder.levels[-1]), sim.navigator.status)
@@ -1173,7 +1260,7 @@ class App:
     def _course_now(self, steer) -> tuple[float | None, float]:
         """Where to fly in the next step: by hand, along the route or as the autopilot likes."""
         decide = self._step % RECORD_EVERY == 0
-        if self.autopilot:
+        if self.autopilot and not self.session.hunt:
             if decide:
                 self._course = self.sim.autopilot_heading()
             return self._course, 1.0
@@ -1279,7 +1366,8 @@ class App:
         # A little more than the column: axis labels of the receiver stand in its margin.
         rect, ui = self.column_rect.inflate(self.pen.px(48), self.pen.px(8)).clip(target.get_rect()), self.ui
         key = (id(steady), id(frame), id(self._mission), self.tab, self.theme.name, self.pen.scale, tuple(rect),
-               self.sim.config.radio.jammer_kind, int(5 * self.now))       # and five times a second in any case
+               self.sim.config.radio.jammer_kind, self.session.hunter.says if self.hunting else None,
+               int(5 * self.now))          # and five times a second in any case
         if key != self._column_key or self._in_use(rect) or rect.width < 1:
             first = len(ui.shown_now)
             self.panel.draw(target, self.column_rect, steady, frame)

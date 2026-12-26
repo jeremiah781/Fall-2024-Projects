@@ -23,6 +23,7 @@ FLOWN = 40.0            # m after which the user has flown the drone
 WIDE = 25.0             # degrees at which two lines have to cross, at the least
 AHEAD = 20.0            # m in front of where it was ruled that a line counts from
 ASIDE = "Past the magenta line the jammer drowns out GPS and the drone has to guess where it is."
+AFTER = "In any other hunt, P lets the autopilot show how it finds a jammer."       # under the closing card
 STEPS = (       # what each card points at, what it says, and what to do: by mouse or keys, and with a gamepad plugged in
     ("drone", "This is you. Click anywhere on the map and the drone flies there.",
      "The arrow keys work too.", "The left stick of the gamepad works too."),
@@ -213,7 +214,7 @@ class Lesson:
             return
         pen, chart = app.pen, app.chart
         words, footnote, buttons = self._say(app)
-        aside = ASIDE if self._aside and self.step < OVER else ""
+        aside = AFTER if self.step == OVER else ASIDE if self._aside else ""
         face = card_face(app, words, min(pen.px(362), chart.rect.width // 2), footnote, aside)      # room for the map
         card = face.get_rect()
         point, ring = self._point(app, STEPS[self.step][0] if self.step < OVER else "", reading)

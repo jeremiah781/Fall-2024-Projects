@@ -602,6 +602,15 @@ def spoofed(check=False, number=5, **window) -> App:
     return App(sim, offscreen=True, **window)
 
 
+def test_the_two_headings_of_the_receiver_do_not_run_into_each_other(monkeypatch):
+    for size, room in (((800, 600), False), ((1280, 800), True)):
+        app = App(Simulation(seed=3), offscreen=True, theme="night", size=size)
+        app.tab = "Receiver"
+        printed = lettered(app, monkeypatch)
+        assert "Telemetry band" in printed and ("Brighter is stronger" in printed) == room
+        app.close()
+
+
 def lettered(app, monkeypatch) -> list:
     """Every word printed in the next frame."""
     found, original = [], Pen.text

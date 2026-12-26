@@ -70,11 +70,12 @@ class ReceiverPanel:
         theme, pen = self.theme, self.pen
         title = pen.text(target, "Telemetry band", (self.plot.x, rect.y), "strong", theme.ink)
         kind = self.link.radio.jammer_kind
-        pen.text(target, wording.of(kind).band.format(kind=kind), (title.right + pen.px(6), rect.y), "body", theme.jam)
+        band = pen.text(target, wording.of(kind).band.format(kind=kind), (title.right + pen.px(6), rect.y), "body", theme.jam)
         note = "Darker is stronger" if not theme.dark else "Brighter is stronger"
         if self.ridges:
             note = "Oldest at the back"
-        pen.text(target, note, (self.plot.right, rect.y + pen.px(2)), "note", theme.quiet, "topright")
+        if band.right + pen.px(10) <= self.plot.right - pen.width(note, "note"):       # only where the two do not meet
+            pen.text(target, note, (self.plot.right, rect.y + pen.px(2)), "note", theme.quiet, "topright")
 
     def _levels(self, frame, frames=FRAMES):
         return self.link.spectrogram_dbm(frame.signal, WINDOW, frames, self.nyquist)

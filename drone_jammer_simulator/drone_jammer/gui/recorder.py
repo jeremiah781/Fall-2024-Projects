@@ -17,7 +17,8 @@ LOW_DB, HIGH_DB = -25.0, 45.0
 
 
 def clock_text(seconds: float) -> str:
-    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
+    whole = int(seconds + 1e-6)         # sixty steps of a sixtieth are a second, give or take what floats lose
+    return f"{whole // 60}:{whole % 60:02d}"
 
 
 class Recorder:

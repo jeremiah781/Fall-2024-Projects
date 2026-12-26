@@ -13,6 +13,8 @@ from drone_jammer.__main__ import main, parse
 from drone_jammer.gui import crash, gamepad, sound, symbols
 from drone_jammer.gui.app import App, Pacer, daily_number, miss_distance
 from drone_jammer.gui.record import Record
+from drone_jammer.gui.recorder import clock_text
+from drone_jammer.gui.units import whole
 from drone_jammer.simulation import CAPTURED, FLYING, REPORTED
 from tests.test_flight import flown
 from tests.test_gui import click, pass_time, places, press
@@ -73,7 +75,7 @@ def test_a_hunt_gives_nothing_away(app):
     app.draw()
     press(app, pygame.K_k)
     press(app, pygame.K_p)
-    assert app.chart.veiled and not app.autopilot
+    assert app.chart.veiled and app.hunting                 # the autopilot of a hunt knows no more than the user
     app.chart.oblique = False
     words = []
     app.chart.note = lambda target, lines, at: words.extend(lines)
@@ -191,6 +193,19 @@ def test_missions_are_remembered_between_sessions(app, home):
     assert (entry.mission, entry.pilot, entry.found) == (5, "Autopilot", True)
     assert Flight.load(record.path(entry)).score == pytest.approx(entry.score, abs=0.1)
     assert record.best("Autopilot") == entry.score and record.best("Hunts") is None
+
+
+def test_the_record_tells_a_flight_as_the_window_told_it(home):
+    """Rounded to a tenth first, 80.46 points became 80.5 and then 80 where the headline said 80; 0:59.96 became 1:00."""
+    record = Record(home)
+    for number in range(12):
+        flight = flown(number, 2.0 + 0.37 * number, hunt=True)
+        entry = record.add(flight, "Custom")
+        assert whole(entry.score) == whole(flight.score) and whole(entry.off_by) == whole(flight.sim.guess_error)
+        assert clock_text(entry.seconds) == clock_text(flight.sim.time)
+        assert (entry.score, entry.seconds) == pytest.approx((flight.score, flight.sim.time), abs=0.001)
+    again = Record(home)                                        # and it reads back what it wrote
+    assert [e.score for e in again.entries] == [e.score for e in record.entries]
 
 
 def test_the_same_mission_ended_twice_in_a_second_keeps_both_recordings(home):

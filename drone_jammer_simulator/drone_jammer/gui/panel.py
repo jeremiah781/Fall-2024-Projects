@@ -100,8 +100,10 @@ def headline(app, reading) -> tuple[str, str, bool]:
     title, alarm = gps_title(reading)
     if app.chart.blind and app.recorder.cursor is None:
         mark = app.session.mark
-        if mark is None:
-            hint = f"Click to fly, press O for a bearing line, right-click to mark the {thing}."
+        if app.hunting:
+            hint = app.session.hunter.says
+        elif mark is None:
+            hint = "Click to fly, O for a bearing line, right-click to mark."
         else:
             gap = float(np.linalg.norm(mark - reading.estimate))
             hint = f"Your mark is {say_distance(gap, unit)} from the drone. Enter reports it."
@@ -190,8 +192,15 @@ class Panel:
                         ui.locked = False
                 elif ui.tick_box(target, "autopilot", beside, "Autopilot", app.autopilot) != app.autopilot:
                     app.toggle_autopilot()
-        y = rect.y + pen.px(40)
-        pen.text(target, pen.fit(sentence, "body", rect.width), (rect.x, y), "body", theme.quiet)
+        y, room = rect.y + pen.px(40), rect.width
+        if app.session.hunt and app.flying and not (app.bare or app.lesson.running):
+            # In a hunt the autopilot stands beside the line that says what it is doing: the row above is full.
+            wide = pen.px(25) + pen.width("Autopilot", "body")
+            box = pygame.Rect(rect.right - wide, y - pen.px(2), wide, pen.height("body") + pen.px(4))
+            if ui.tick_box(target, "autopilot", box, "Autopilot", app.autopilot) != app.autopilot:
+                app.toggle_autopilot()
+            room -= wide + pen.px(14)
+        pen.text(target, pen.fit(sentence, "body", room), (rect.x, y), "body", theme.quiet)
         return y + pen.height("body")
 
     def draw_number(self, target, strip, edges) -> None:
