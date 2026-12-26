@@ -57,7 +57,7 @@ The apps are not signed. Windows asks before it starts one: choose *More info*, 
 
 The app is the same window and takes the same options. It keeps its settings and flights in the same `~/.drone_jammer`. Each build is started once on GitHub, without a screen, before it is offered: it has to fly and make a GIF. Nobody has yet opened the Windows or the macOS app by hand. [packaging/README.md](packaging/README.md) says how to build one yourself.
 
-**Automatic tests**: every push and pull request that touches this folder runs Ruff and the tests on GitHub, on Linux and Windows with Python 3.10, 3.13 and 3.15 and on macOS with 3.13, and builds the three apps. The steps are in `.github/workflows/drone-jammer.yml` at the top of the repository.
+**Automatic tests**: every pull request that touches this folder, and every change of it that lands on `main`, runs Ruff and the tests on GitHub, on Linux and Windows with Python 3.10, 3.13 and 3.15 and on macOS with 3.13, and builds the three apps. The steps are in `.github/workflows/drone-jammer.yml` at the top of the repository.
 
 ## Hunt
 

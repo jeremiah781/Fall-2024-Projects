@@ -1,11 +1,13 @@
 name: Drone and jammer
 
 # The repository holds other projects, so only changes to this one start a run.
+# A branch is tested through its pull request and main when something lands on it:
+# a push to a branch that has a pull request would otherwise start two runs at once.
 # GitHub does not apply the path filter to a pushed tag: a tag drone-jammer-v...
 # always starts a run, and that run ends by attaching the apps to a release.
 on:
   push:
-    branches: ["**"]
+    branches: [main]
     tags: ["drone-jammer-v*"]
     paths:
       - drone_jammer_simulator/**
